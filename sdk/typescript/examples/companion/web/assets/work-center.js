@@ -260,8 +260,13 @@ $(".tabs")?.addEventListener("click", (event) => {
 
 window.addEventListener("popstate", () => activateView(viewFromLocation()));
 window.addEventListener("pageshow", (event) => {
-  if (event.persisted) $("#workChatProject").disabled = false;
+  if (event.persisted) {
+    $("#workChatProject").disabled = false;
+    openingProjectConversation = false;
+    refreshProjectConversationList();
+  }
 });
+window.addEventListener("storage", () => refreshProjectConversationList());
 
 function abilityName(id) {
   const labels = {
@@ -463,11 +468,43 @@ function renderSpaces() {
   };
 }
 
-function projectSection({ id, title, count, rows, empty, action = "" }) {
-  return `<section class="project-section" aria-labelledby="${id}">
+let openingProjectConversation = false;
+
+function projectSection({ id, title, count, rows, empty, action = "", sectionId = "", projectSpaceId = "" }) {
+  return `<section class="project-section"${sectionId ? ` id="${escapeHtml(sectionId)}"` : ""}${projectSpaceId ? ` data-project-space-id="${escapeHtml(projectSpaceId)}"` : ""} aria-labelledby="${id}">
     <header><h2 id="${id}">${title}</h2><span class="project-count">${rows.length < count ? `显示 ${rows.length} / ` : ""}${count}</span>${action}</header>
     ${rows.length ? `<ul class="project-rows">${rows.join("")}</ul>` : `<p class="project-empty">${empty}</p>`}
   </section>`;
+}
+
+function projectConversations(spaceId) {
+  try {
+    const result = window.ClownfishProjectChatHandoff.readBoundConversations(localStorage, spaceId);
+    if (!result?.ok) return { ok: false, conversations: [] };
+    return { ok: true, conversations: result.conversations.filter((item) => item.projectSpaceId === spaceId)
+      .sort((a, b) => Number(b.updatedAt || b.createdAt || 0) - Number(a.updatedAt || a.createdAt || 0)) };
+  } catch {
+    return { ok: false, conversations: [] };
+  }
+}
+
+function projectConversationSection(spaceId) {
+  const result = projectConversations(spaceId);
+  const rows = result.conversations.map((item) => {
+    let updated = "暂无时间";
+    try { updated = date(item.updatedAt || item.createdAt); } catch { /* Corrupt local timestamps do not hide the project. */ }
+    return `<li class="project-row project-conversation-row">
+      <button type="button" class="project-conversation-open" data-open-project-conversation="${escapeHtml(item.id)}"><strong class="project-row-title">${escapeHtml(item.title || "新对话")}</strong><time>${escapeHtml(updated)}</time></button>
+    </li>`;
+  });
+  return projectSection({ id: "project-conversations", sectionId: "project-conversations-section", projectSpaceId: spaceId, title: "项目会话", count: result.conversations.length, rows,
+    empty: result.ok ? "这个项目还没有会话。" : "本机会话暂时无法读取。" });
+}
+
+function refreshProjectConversationList() {
+  const section = $("#project-conversations-section");
+  const spaceId = section?.dataset?.projectSpaceId;
+  if (spaceId && spaceId === projectIdFromLocation()) section.outerHTML = projectConversationSection(spaceId);
 }
 
 function renderProjectOverview({ space, tasks, materials, artifacts, nextAction, counts }) {
@@ -530,8 +567,29 @@ function renderProjectOverview({ space, tasks, materials, artifacts, nextAction,
   content.innerHTML = `<div class="project-overview">
     <section class="project-next" aria-labelledby="project-next"><h2 id="project-next">下一步</h2>${next}</section>
     <div class="project-overview-columns">${taskSection}<div class="project-side">${materialSection}${artifactSection}</div></div>
+    ${projectConversationSection(space.id)}
   </div>`;
+  openingProjectConversation = false;
   content.onclick = (event) => {
+    const conversation = event.target.closest("[data-open-project-conversation]");
+    if (conversation) {
+      if (openingProjectConversation || space.id !== projectIdFromLocation() || (content.contains && !content.contains(conversation))) return;
+      const current = projectConversations(space.id);
+      const selected = current.ok && current.conversations.find((item) => item.id === conversation.dataset.openProjectConversation && item.projectSpaceId === space.id);
+      if (!selected) {
+        refreshProjectConversationList();
+        toast(current.ok ? "这条会话已不在当前项目中。" : "本机会话暂时无法读取。", true);
+        return;
+      }
+      openingProjectConversation = true;
+      try {
+        location.assign(window.ClownfishProjectChatHandoff.startOpen(sessionStorage, space.id, selected.id));
+      } catch {
+        openingProjectConversation = false;
+        toast("暂时无法打开这条会话，请重试。", true);
+      }
+      return;
+    }
     const trigger = event.target.closest("[data-preview-resource]");
     if (trigger) void openResourcePreview(trigger.dataset.previewResource, trigger);
   };

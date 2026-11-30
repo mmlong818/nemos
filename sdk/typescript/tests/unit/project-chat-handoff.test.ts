@@ -100,3 +100,76 @@ test("invalid IDs and storage failures produce no launch URL", () => {
   assert.throws(() => handoff.start({ setItem() { throw new Error("storage blocked"); } }, projectId, { token, now }));
   assert.equal(page.records.size, 0);
 });
+
+test("opening an existing chat consumes one nonce and keeps a reload-safe error marker until success", () => {
+  const page = browser();
+  const conversationId = "conversation-existing";
+  const href = handoff.startOpen(page.storage, projectId, conversationId, { token, now });
+  assert.equal(href, "/?projectOpen=" + token);
+  page.location.search = new URL(href, "http://127.0.0.1").search;
+  assert.deepEqual(handoff.consume(page.location, page.history, page.storage, { now }),
+    { kind: "open", spaceId: projectId, conversationId });
+  assert.deepEqual(page.navigations, ["/?projectOpenError=1"]);
+  assert.equal(page.records.size, 0);
+  assert.deepEqual(handoff.consume(page.location, page.history, page.storage, { now }),
+    { kind: "open", spaceId: "", conversationId: "" });
+  page.location.search = href.slice(1);
+  assert.deepEqual(handoff.consume(page.location, page.history, page.storage, { now }),
+    { kind: "open", spaceId: "", conversationId: "" });
+});
+
+test("open intent rejects expired, mixed, replayed and malformed records without revealing another startup action", () => {
+  for (const search of [
+    "?projectOpen=" + token + "&goal=career&session=other",
+    "?projectOpen=" + token + "&projectTransfer=" + other,
+    "?projectOpen=" + token + "&projectOpen=" + token,
+    "?projectOpen=" + token + "&idea=other",
+  ]) {
+    const page = browser(search);
+    handoff.startOpen(page.storage, projectId, "conversation-existing", { token, now });
+    assert.deepEqual(handoff.consume(page.location, page.history, page.storage, { now }),
+      { kind: "open", spaceId: "", conversationId: "" });
+    assert.equal(page.records.size, 0);
+    assert.equal(page.location.search, "?projectOpenError=1");
+  }
+  for (const raw of [
+    "{", JSON.stringify({ version: 1, spaceId: projectId, conversationId: "conversation-existing", createdAt: now - 120_001 }),
+    JSON.stringify({ version: 1, spaceId: projectId, conversationId: "conversation-existing", createdAt: now + 1 }),
+    JSON.stringify({ version: 1, spaceId: projectId, conversationId: "main", createdAt: now }),
+  ]) {
+    const page = browser("?projectOpen=" + token);
+    page.storage.setItem("clownfish-project-chat-open-v1:" + token, raw);
+    assert.deepEqual(handoff.consume(page.location, page.history, page.storage, { now }),
+      { kind: "open", spaceId: "", conversationId: "" });
+    assert.equal(page.records.size, 0);
+  }
+});
+
+test("bound chat reads use the persisted own persona node and exact project ID without mutation", () => {
+  const page = browser();
+  assert.deepEqual(handoff.readBoundConversations(page.storage, projectId), { ok: true, conversations: [] });
+  page.storage.setItem("clownfish-conversation-trees-v20260813b", "{}");
+  assert.deepEqual(handoff.readBoundConversations(page.storage, projectId), { ok: true, conversations: [] });
+  const trees = {
+    "persona:clownfish": { activeId: "conversation-other", nodes: {
+      "conversation-one": { id: "conversation-one", projectSpaceId: projectId, messages: [], title: "原任务", updatedAt: 42, config: { workMode: "task" } },
+      "conversation-other": { id: "conversation-other", projectSpaceId: "elsewhere", messages: [] },
+      "conversation-broken": { id: "wrong", projectSpaceId: projectId, messages: [] },
+      "conversation-invalid": { id: "conversation-invalid", projectSpaceId: projectId, messages: null },
+    } },
+    "persona:someone-else": { nodes: { "conversation-two": { id: "conversation-two", projectSpaceId: projectId, messages: [] } } },
+    "group:advisory": { nodes: { "conversation-group": { id: "conversation-group", projectSpaceId: projectId, messages: [] } } },
+  };
+  const raw = JSON.stringify(trees);
+  page.storage.setItem("clownfish-conversation-trees-v20260813b", raw);
+  assert.deepEqual(handoff.readBoundConversations(page.storage, projectId), {
+    ok: true, conversations: [{ id: "conversation-one", title: "原任务", updatedAt: 42, projectSpaceId: projectId }],
+  });
+  assert.equal(page.storage.getItem("clownfish-conversation-trees-v20260813b"), raw);
+  assert.deepEqual(handoff.readBoundConversations(page.storage, "elsewhere").conversations.map((item: { id: string }) => item.id),
+    ["conversation-other"]);
+  page.storage.setItem("clownfish-conversation-trees-v20260813b", "{");
+  assert.deepEqual(handoff.readBoundConversations(page.storage, projectId), { ok: false, conversations: [] });
+  assert.deepEqual(handoff.readBoundConversations({ getItem() { throw new Error("blocked"); } }, projectId),
+    { ok: false, conversations: [] });
+});
