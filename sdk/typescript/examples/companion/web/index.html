@@ -3277,6 +3277,14 @@
 <script>
 const BUILD = "v16 clownfish-identity-migration";
 const APP_PERSONA_ID = "clownfish";
+const projectChatHandoff = consumeProjectChatHandoff();
+let projectChatReopenPending = projectChatHandoff?.kind === "open";
+let projectChatStorage = null;
+try { projectChatStorage = window.localStorage; } catch {}
+const projectChatOpenPreflight = projectChatReopenPending &&
+  window.ClownfishProjectChatHandoff.readBoundConversations(projectChatStorage, projectChatHandoff.spaceId);
+const projectChatOpenAllowed = !projectChatReopenPending || !!projectChatOpenPreflight?.conversations.some(
+  (conversation) => conversation.id === projectChatHandoff.conversationId);
 const ADVISORY_GROUP_ID = "nemos_advisory_group";
 const PERSONA_ID_MIGRATIONS = new Map([
   [String.fromCharCode(...[122, 104, 105, 119, 101, 105]), "clownfish"],
@@ -3307,8 +3315,10 @@ function migrateStorageKey(codes, target, storage) {
   if (existing !== null && storage.getItem(target) === null) storage.setItem(target, existing);
   if (source !== target) storage.removeItem(source);
 }
-migrateStorageKey([110, 101, 109, 111, 115, 95, 99, 111, 109, 112, 97, 110, 105, 111, 110, 95, 100, 101, 118, 101, 108, 111, 112, 101, 114, 95, 109, 111, 100, 101], "clownfish_developer_mode", localStorage);
-migrateStorageKey([110, 101, 109, 111, 115, 45, 97, 103, 101, 110, 116, 45, 100, 101, 108, 105, 118, 101, 114, 101, 100, 45, 114, 117, 110, 115, 45, 118, 49], "clownfish-agent-delivered-runs-v1", localStorage);
+if (projectChatOpenAllowed) {
+  migrateStorageKey([110, 101, 109, 111, 115, 95, 99, 111, 109, 112, 97, 110, 105, 111, 110, 95, 100, 101, 118, 101, 108, 111, 112, 101, 114, 95, 109, 111, 100, 101], "clownfish_developer_mode", localStorage);
+  migrateStorageKey([110, 101, 109, 111, 115, 45, 97, 103, 101, 110, 116, 45, 100, 101, 108, 105, 118, 101, 114, 101, 100, 45, 114, 117, 110, 115, 45, 118, 49], "clownfish-agent-delivered-runs-v1", localStorage);
+}
 
 console.log("%c[companion] 客户端构建：" + BUILD, "color:#8b5cf6;font-weight:bold");
 const $ = (s) => document.querySelector(s);
@@ -3712,7 +3722,7 @@ function migrateStoredChatIdentities() {
     try { localStorage.setItem(CHAT_LOGS_KEY, JSON.stringify(chatLogs)); } catch {}
   }
 }
-migrateStoredChatIdentities();
+if (projectChatOpenAllowed) migrateStoredChatIdentities();
 function migrateLegacyOnboarding() {
   const markers = ["欢迎使用", "不是普通聊天机器人", "不是孤立的对话窗口", "每个人都有自己的定位", "当前内置角色", "像微信一样打字", "直接开始对话", "语音通话哦"];
   let changed = false;
@@ -3737,7 +3747,7 @@ function migrateLegacyOnboarding() {
   }
   if (changed) try { localStorage.setItem(CHAT_LOGS_KEY, JSON.stringify(chatLogs)); } catch {}
 }
-migrateLegacyOnboarding();
+if (projectChatOpenAllowed) migrateLegacyOnboarding();
 function dedupeAppOnboarding() {
   const key = "persona:" + APP_PERSONA_ID;
   const entries = Array.isArray(chatLogs[key]) ? chatLogs[key] : [];
@@ -3775,7 +3785,7 @@ function dedupeAppOnboarding() {
   chatLogs[key] = nextEntries;
   saveLogs();
 }
-dedupeAppOnboarding();
+if (projectChatOpenAllowed) dedupeAppOnboarding();
 const CONVERSATION_TREE_KEY = "clownfish-conversation-trees-v20260813b";
 const CONVERSATION_DRAFTS_KEY = "clownfish-conversation-drafts-v20260813b";
 let conversationTrees = {};
@@ -3875,6 +3885,7 @@ function scheduleSaveConversationDraft() {
 }
 function flushConversationDraft() {
   if (draftSaveTimer !== null) { clearTimeout(draftSaveTimer); draftSaveTimer = null; }
+  if (!state.target) return;
   saveConversationDraft();
 }
 function restoreConversationDraft() {
@@ -3883,24 +3894,30 @@ function restoreConversationDraft() {
   input.value = conversationDrafts[activeConversationId()] || "";
   if (input.id === "heroTxt") $("#txt").value = "";
 }
-function switchConversation(id) {
+function switchConversation(id, { requirePersistence = false } = {}) {
   const key = logKey();
   const tree = ensureConversationTree(key);
-  if (!tree || !tree.nodes[id]) return;
+  if (!tree || !tree.nodes[id]) return false;
   if (tree.activeId === id) {
     $("#txt")?.focus();
-    return;
+    return true;
   }
   projectChatNavigation += 1;
-  flushConversationDraft();
+  if (!requirePersistence) flushConversationDraft();
+  const previousId = tree.activeId;
   tree.activeId = id;
   chatLogs[key] = tree.nodes[id].messages;
-  saveConversationTrees();
+  if (!saveConversationTrees() && requirePersistence) {
+    tree.activeId = previousId;
+    chatLogs[key] = tree.nodes[previousId].messages;
+    return false;
+  }
   saveLogs();
   renderLog();
   renderContacts();
   renderConversationHeader();
   restoreConversationDraft();
+  return true;
 }
 const GENERIC_CONVERSATION_TITLES = new Set(["新对话", "新任务", "新分支", "对话", "直接聊聊", "完成任务", "学习辅导"]);
 function fallbackConversationTitle(text) {
@@ -4556,6 +4573,7 @@ function renderLog() {
 
 async function loadState() {
   const s = await api("/api/state");
+  if (projectChatReopenPending && !projectChatOpenStillBound()) throw new Error("Project conversation changed before startup");
   state.personas = s.personas; state.contactIds = s.contactIds || state.personas.map((p) => p.id); state.contactCandidateIds = s.contactCandidateIds || state.contactIds; state.groups = s.groups;
   state.relationships = s.relationships || []; state.relationOf = s.relationOf || {};
   state.avatars = s.avatars || { personas: {} };
@@ -5364,13 +5382,45 @@ const slashCommandAvailable = (command) => command.action.type !== "project-prog
 function setProjectProgressStatus(text) {
   $("#projectProgressStatus").textContent = text;
 }
+function showProjectChatOpenError() {
+  if (document.querySelector("#projectChatOpenError")) return;
+  for (const child of document.body.children) {
+    if (child.tagName === "SCRIPT" || child.tagName === "LINK") continue;
+    child.hidden = true;
+    child.inert = true;
+  }
+  const panel = document.createElement("main");
+  panel.id = "projectChatOpenError";
+  panel.setAttribute("role", "alert");
+  panel.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:#fff;padding:12vh max(2rem,calc((100vw - 38rem)/2));font:16px/1.6 system-ui;color:#24313a";
+  panel.innerHTML = '<h1>无法打开原对话</h1><p>对话可能已删除或移出此项目。请返回项目列表，重新选择对话。</p><a href="/spaces">返回项目列表</a>';
+  document.body.appendChild(panel);
+}
+function projectChatOpenStillBound() {
+  return projectChatOpenAllowed && !!window.ClownfishProjectChatHandoff.readBoundConversations(
+    projectChatStorage, projectChatHandoff.spaceId).conversations.some(
+      (conversation) => conversation.id === projectChatHandoff.conversationId);
+}
+function latestProjectChatOpenTree() {
+  if (!projectChatOpenStillBound()) return null;
+  try {
+    const persisted = JSON.parse(projectChatStorage.getItem(CONVERSATION_TREE_KEY));
+    const key = "persona:" + APP_PERSONA_ID;
+    const tree = persisted?.[key];
+    const node = tree?.nodes?.[projectChatHandoff.conversationId];
+    if (!persisted || typeof persisted !== "object" || Array.isArray(persisted) ||
+        !tree || !tree.nodes?.[tree.activeId] || !Array.isArray(tree.nodes[tree.activeId].messages) ||
+        !node || node.id !== projectChatHandoff.conversationId ||
+        node.projectSpaceId !== projectChatHandoff.spaceId || !Array.isArray(node.messages)) return null;
+    return persisted;
+  } catch { return null; }
+}
 let projectBindingGeneration = 0;
 const projectBindingLabels = new Map();
-const projectChatHandoff = consumeProjectChatHandoff();
 let projectChatNavigation = 0;
 let projectChatView = null;
 let openedProjectChatId = "";
-let projectChatDeliveryScope = projectChatHandoff?.spaceId
+let projectChatDeliveryScope = projectChatHandoff?.spaceId && projectChatHandoff.kind !== "open"
   ? new Map(Object.entries(conversationTrees).map(([key, tree]) => [key, tree?.activeId]))
   : null;
 
@@ -5472,6 +5522,78 @@ function installProjectChat(view, space) {
 
 async function maybeOpenProjectChat() {
   if (!projectChatHandoff) { maybeStartGoalConversation(); return; }
+  if (projectChatHandoff.kind === "open") {
+    if (!projectChatOpenStillBound()) {
+      projectChatDeliveryScope = null;
+      showProjectChatOpenError();
+      return;
+    }
+    try {
+      const result = await api("/api/capabilities/space?" + new URLSearchParams({ id: projectChatHandoff.spaceId, view: "chat-progress" }));
+      const card = window.ClownfishChatProjectProgress.snapshot(result);
+      if (card?.space?.id !== projectChatHandoff.spaceId || !projectChatOpenStillBound()) {
+        showProjectChatOpenError();
+        return;
+      }
+    } catch {
+      showProjectChatOpenError();
+      return;
+    }
+    const latestTrees = latestProjectChatOpenTree();
+    const priorDeliveryScope = latestTrees
+      ? new Map(Object.entries(latestTrees).map(([id, item]) => [id, item?.activeId])) : null;
+    const key = "persona:" + APP_PERSONA_ID;
+    const tree = latestTrees?.[key];
+    const node = tree?.nodes?.[projectChatHandoff.conversationId];
+    if (!isOnboardingComplete() || logKey() !== key || !node || node.id !== projectChatHandoff.conversationId ||
+        node.projectSpaceId !== projectChatHandoff.spaceId || !Array.isArray(node.messages)) {
+      projectChatDeliveryScope = null;
+      showProjectChatOpenError();
+      return;
+    }
+    const displayedId = conversationTrees[key]?.activeId;
+    try {
+      const latestDrafts = JSON.parse(projectChatStorage.getItem(CONVERSATION_DRAFTS_KEY) || "{}");
+      if (!latestDrafts || typeof latestDrafts !== "object" || Array.isArray(latestDrafts)) throw new Error("Invalid drafts");
+      if (draftSaveTimer !== null) {
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = null;
+        if (displayedId && tree.nodes[displayedId]) {
+          const value = (currentComposerInput()?.value || "").slice(0, 12000);
+          if (value) latestDrafts[displayedId] = value;
+          else delete latestDrafts[displayedId];
+          projectChatStorage.setItem(CONVERSATION_DRAFTS_KEY, JSON.stringify(latestDrafts));
+        }
+      }
+      conversationDrafts = latestDrafts;
+    } catch {
+      showProjectChatOpenError();
+      return;
+    }
+    conversationTrees = latestTrees;
+    chatLogs[key] = tree.nodes[tree.activeId].messages;
+    if (!switchConversation(node.id, { requirePersistence: true })) {
+      showProjectChatOpenError();
+      return;
+    }
+    renderLog();
+    renderConversationHeader();
+    restoreConversationDraft();
+    if (conversationTrees[key]?.activeId !== node.id || !projectChatOpenStillBound()) {
+      projectChatDeliveryScope = null;
+      showProjectChatOpenError();
+      return;
+    }
+    projectChatReopenPending = false;
+    openedProjectChatId = node.id;
+    projectChatDeliveryScope = priorDeliveryScope;
+    try { history.replaceState(history.state, "", "/" + location.hash); } catch {}
+    currentComposerInput()?.focus();
+    startAgentEventStream();
+    refreshAgentOps().catch(() => {});
+    pollCapabilityTasks();
+    return;
+  }
   const fail = (message) => {
     projectChatDeliveryScope = null;
     setProjectProgressStatus(message);
@@ -7473,6 +7595,7 @@ function renderAgentOps() {
   });
 }
 async function refreshAgentOps() {
+  if (projectChatReopenPending) return;
   if (agentOpsRefreshBusy) {
     agentOpsRefreshQueued = true;
     return;
@@ -7522,6 +7645,7 @@ async function refreshAgentOps() {
   }
 }
 function startAgentEventStream() {
+  if (projectChatReopenPending) return;
   if (!window.ClownfishAgentEvents || agentEventSource) return;
   window.ClownfishActivityRail?.configure({ api, decide: decideAgentApproval, refresh: refreshAgentOps, toolLabel: agentToolLabel, time: agentTime, editPersona: () => openPersonaModal(APP_PERSONA_ID), personaName: () => ((state.personas || []).find((p) => p.id === APP_PERSONA_ID) || {}).name });
   agentEventSource = window.ClownfishAgentEvents.connect({ onSync: refreshAgentOps, onStatus: (status) => window.ClownfishActivityRail?.setConnection(status), onEvent: (name, event) => {
@@ -7921,6 +8045,7 @@ async function deleteSkill(id, name) {
   renderCapabilityLists();
 }
 async function pollCapabilityTasks() {
+  if (projectChatReopenPending) return;
   if (capPollBusy) return;
   capPollBusy = true;
   const projectScope = captureProjectChatDelivery();
@@ -8401,14 +8526,18 @@ $("#onboardName").addEventListener("keydown", (e) => {
 });
 
 applyDeveloperMode();
-refreshToolSettings().catch(() => {});
-loadState().then(maybeOpenProjectChat).catch(() => {
-  if (!projectChatHandoff) return;
-  projectChatDeliveryScope = null;
-  setProjectProgressStatus("无法打开项目对话，请返回项目详情重试。");
-});
-refreshAgentOps().catch(() => {});
-if (location.hash === "#settings") {
+if (!projectChatOpenAllowed) showProjectChatOpenError();
+else {
+  refreshToolSettings().catch(() => {});
+  loadState().then(maybeOpenProjectChat).catch(() => {
+    if (!projectChatHandoff) return;
+    projectChatDeliveryScope = null;
+    if (projectChatReopenPending) showProjectChatOpenError();
+    else setProjectProgressStatus("无法打开项目对话，请返回项目详情重试。");
+  });
+  if (!projectChatReopenPending) refreshAgentOps().catch(() => {});
+}
+if (projectChatOpenAllowed && location.hash === "#settings") {
   setTimeout(() => {
     openSettingsMenu();
     history.replaceState(null, "", location.pathname + location.search);
@@ -8420,7 +8549,7 @@ setInterval(pollCapabilityTasks, 60000);
 // 只在应用开着时出现；错过的几次服务端不补。
 let goalCheckInBusy = false;
 async function pollGoalCheckIns() {
-  if (goalCheckInBusy || !isOnboardingComplete()) return;
+  if (projectChatReopenPending || goalCheckInBusy || !isOnboardingComplete()) return;
   goalCheckInBusy = true;
   const projectScope = captureProjectChatDelivery();
   try {
@@ -8447,7 +8576,7 @@ async function pollGoalCheckIns() {
 // 帮我盯着：有新情况时由服务端记下，这里取来在聊天里说一句（附来源），回执后不再重复。
 let watchAlertBusy = false;
 async function pollWatchAlerts() {
-  if (watchAlertBusy || !isOnboardingComplete()) return;
+  if (projectChatReopenPending || watchAlertBusy || !isOnboardingComplete()) return;
   watchAlertBusy = true;
   const projectScope = captureProjectChatDelivery();
   try {

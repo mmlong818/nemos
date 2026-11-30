@@ -249,3 +249,61 @@ test('已加载的项目入口绑定真实 ID，防重复点击并可在后退�
   page.renderProjectError(404);
   assert.equal(control.hidden, true);
 });
+
+test('项目会话只显示精确绑定的本地对话，并在点击时复查删除与改绑', () => {
+  const project = { space: { id: 'p&1', title: '项目', status: 'active' }, tasks: [], materials: [], artifacts: [],
+    nextAction: null, counts: { tasks: 0, materials: 0, artifacts: 0 } };
+  const rows = [
+    { id: 'older', title: '早前对话', projectSpaceId: 'p&1', updatedAt: 1000 },
+    { id: 'newer', title: '<img src=x onerror=1>' + '长'.repeat(100), projectSpaceId: 'p&1', updatedAt: 2000 },
+    { id: 'other', title: '不能泄露', projectSpaceId: 'p&2', updatedAt: 3000 },
+  ];
+  rows.push(...Array.from({ length: 9 }, (_, index) => ({ id: `extra-${index}`, title: `更多会话 ${index}`, projectSpaceId: 'p&1', updatedAt: index })));
+  const content: any = { innerHTML: '', onclick: null, contains: () => true };
+  const chat: any = { hidden: true, disabled: false, onclick: null };
+  const nodes: Record<string, any> = { '#content': content, '#workChatProject': chat };
+  const navigations: string[] = [];
+  const notices: string[] = [];
+  let readFails = false;
+  let activeId = project.space.id;
+  const context: any = {
+    project, document: {}, $: (selector: string) => nodes[selector] ||= {}, window: { ClownfishProjectChatHandoff: {
+      readBoundConversations: (_storage: unknown, id: string) => readFails ? { ok: false, conversations: [] } :
+        { ok: true, conversations: rows.filter(row => row.projectSpaceId === id) },
+      startOpen: (_storage: unknown, id: string, conversationId: string) => `/?projectOpen=${id}:${conversationId}`,
+    } },
+    localStorage: {}, sessionStorage: {}, location: { assign: (url: string) => navigations.push(url) },
+    projectIdFromLocation: () => activeId, resourceKindLabel: () => '', storylineStatusLabel: () => '',
+    closeResourcePreview() {}, toast: (message: string) => notices.push(message),
+  };
+  runInNewContext(`${source.slice(source.indexOf('function escapeHtml('), source.indexOf('async function api('))}
+    ${source.slice(source.indexOf('function projectSection('), source.indexOf('async function continueOneOffTask('))}
+    renderProjectOverview(project);`, context);
+  assert.match(content.innerHTML, /id="project-conversations-section" data-project-space-id="p&amp;1"/);
+  assert.ok(content.innerHTML.indexOf('data-open-project-conversation="newer"') < content.innerHTML.indexOf('data-open-project-conversation="older"'));
+  assert.match(content.innerHTML, /data-open-project-conversation="extra-0"/);
+  assert.match(content.innerHTML, /项目会话<\/h2><span class="project-count">11<\/span>/);
+  assert.match(content.innerHTML, /&lt;img src=x onerror=1&gt;/);
+  assert.doesNotMatch(content.innerHTML, /不能泄露|<img/);
+  const click = (id: string) => content.onclick({ target: { closest: (selector: string) =>
+    selector === '[data-open-project-conversation]' ? { dataset: { openProjectConversation: id } } : null } });
+  rows.splice(rows.findIndex(row => row.id === 'newer'), 1);
+  click('newer');
+  assert.deepEqual(navigations, []);
+  assert.match(notices.at(-1) || '', /已不在当前项目/);
+  rows.find(row => row.id === 'older')!.projectSpaceId = 'p&2';
+  click('older');
+  assert.deepEqual(navigations, []);
+  rows.find(row => row.id === 'older')!.projectSpaceId = 'p&1';
+  readFails = true;
+  click('older');
+  assert.deepEqual(navigations, []);
+  readFails = false;
+  activeId = 'p&2';
+  click('older');
+  assert.deepEqual(navigations, []);
+  activeId = 'p&1';
+  click('older');
+  click('older');
+  assert.deepEqual(navigations, ['/?projectOpen=p&1:older']);
+});
