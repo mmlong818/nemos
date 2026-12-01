@@ -3183,6 +3183,7 @@
         <span class="chat-project-scope-heading">本会话项目</span>
         <span id="conversationProjectLabel" aria-live="polite">未设置</span>
         <button id="setConversationProject" type="button" aria-haspopup="dialog">设置项目</button>
+        <button id="openConversationProject" type="button" hidden>打开项目</button>
         <button id="clearConversationProject" type="button" aria-label="清除本会话项目" hidden>清除</button>
       </div>
       <p id="projectProgressStatus" role="status"></p>
@@ -3886,6 +3887,12 @@ function scheduleSaveConversationDraft() {
 function flushConversationDraft() {
   if (draftSaveTimer !== null) { clearTimeout(draftSaveTimer); draftSaveTimer = null; }
   if (!state.target) return;
+  if (boundProjectNavigationDraft && !boundProjectOpenIsCurrent(boundProjectNavigationDraft)) boundProjectNavigationDraft = null;
+  if (boundProjectNavigationDraft && activeConversationId() === boundProjectNavigationDraft.conversationId) {
+    if (currentComposerInput()?.value === boundProjectNavigationDraft.value) return;
+    persistBoundProjectDraft(boundProjectNavigationDraft);
+    return;
+  }
   saveConversationDraft();
 }
 function restoreConversationDraft() {
@@ -5418,6 +5425,9 @@ function latestProjectChatOpenTree() {
 let projectBindingGeneration = 0;
 const projectBindingLabels = new Map();
 let projectChatNavigation = 0;
+let boundProjectOpenRequest = null;
+let boundProjectNavigationDraft = null;
+let boundProjectComposerComposing = false;
 let projectChatView = null;
 let openedProjectChatId = "";
 let projectChatDeliveryScope = projectChatHandoff?.spaceId && projectChatHandoff.kind !== "open"
@@ -5642,7 +5652,122 @@ function renderConversationProject() {
   else if (known?.status === "archived") label += "（已归档）";
   $("#conversationProjectLabel").textContent = label;
   $("#setConversationProject").textContent = projectId ? "更换项目" : "设置项目";
+  $("#openConversationProject").hidden = !projectId;
+  $("#openConversationProject").disabled = !!boundProjectOpenRequest && boundProjectOpenIsCurrent(boundProjectOpenRequest);
   $("#clearConversationProject").hidden = !projectId;
+}
+
+function boundProjectOpenIsCurrent(request) {
+  if (!request || !currentProjectScope(request) || !projectProgressNaturalLanguageAvailable() ||
+      request.invalidated || request.navigation !== projectChatNavigation) return false;
+  const tree = conversationTrees[request.key];
+  return tree?.nodes?.[request.conversationId]?.id === request.conversationId &&
+    boundProjectId(tree.nodes[request.conversationId]) === request.projectId;
+}
+
+function storedBoundProjectId(request) {
+  try {
+    const raw = localStorage.getItem(CONVERSATION_TREE_KEY);
+    if (raw === null) return null;
+    const trees = JSON.parse(raw);
+    if (!trees || typeof trees !== "object" || Array.isArray(trees)) return undefined;
+    const tree = trees[request.key];
+    if (!tree || !tree.nodes || typeof tree.nodes !== "object") return null;
+    return boundProjectId(tree.nodes[request.conversationId]) || null;
+  } catch { return undefined; }
+}
+
+function boundProjectStillPersisted(request) {
+  return storedBoundProjectId(request) === request.projectId;
+}
+
+function boundProjectPersistenceMessage(request) {
+  return storedBoundProjectId(request) === undefined
+    ? "无法核对本机保存的会话项目，请检查本机存储后重试。"
+    : "本会话的项目绑定已变化，请重新打开。";
+}
+
+function invalidateBoundProjectOpenFromStorage(event) {
+  const request = boundProjectOpenRequest;
+  if (!request || event.key !== CONVERSATION_TREE_KEY) return;
+  let trees;
+  try { trees = event.newValue === null ? null : JSON.parse(event.newValue); } catch { return; }
+  if (trees !== null && (typeof trees !== "object" || Array.isArray(trees))) return;
+  const tree = trees?.[request.key];
+  if ((!tree || !tree.nodes || typeof tree.nodes !== "object") && !request.persistedAtClick) return;
+  if (boundProjectId(tree?.nodes?.[request.conversationId]) === request.projectId) return;
+  if (boundProjectOpenIsCurrent(request)) setProjectProgressStatus("本会话的项目绑定已变化，请重新打开。");
+  request.invalidated = true;
+  boundProjectOpenRequest = null;
+  renderConversationProject();
+}
+
+function persistBoundProjectDraft(request) {
+  if (!boundProjectOpenIsCurrent(request)) return false;
+  const input = currentComposerInput();
+  if (!input) return false;
+  const value = input.value;
+  try {
+    const drafts = JSON.parse(localStorage.getItem(CONVERSATION_DRAFTS_KEY) || "{}");
+    if (!drafts || typeof drafts !== "object" || Array.isArray(drafts)) return false;
+    if (value) drafts[request.conversationId] = value;
+    else delete drafts[request.conversationId];
+    localStorage.setItem(CONVERSATION_DRAFTS_KEY, JSON.stringify(drafts));
+    const saved = JSON.parse(localStorage.getItem(CONVERSATION_DRAFTS_KEY) || "{}");
+    if (!saved || typeof saved !== "object" || Array.isArray(saved) ||
+        (value ? saved[request.conversationId] !== value : Object.hasOwn(saved, request.conversationId))) return false;
+    conversationDrafts = saved;
+    if (draftSaveTimer !== null) { clearTimeout(draftSaveTimer); draftSaveTimer = null; }
+    boundProjectNavigationDraft = { ...request, value };
+    return true;
+  } catch { return false; }
+}
+
+async function openBoundConversationProject() {
+  const scope = projectScope(true);
+  const projectId = boundProjectId(conversationTrees[scope.key]?.nodes?.[scope.conversationId]);
+  const request = { ...scope, projectId, navigation: projectChatNavigation };
+  if (!projectId || !boundProjectOpenIsCurrent(request)) return;
+  if (!boundProjectStillPersisted(request)) { setProjectProgressStatus(boundProjectPersistenceMessage(request)); return; }
+  request.persistedAtClick = true;
+  if (boundProjectOpenRequest && boundProjectOpenIsCurrent(boundProjectOpenRequest)) return;
+  boundProjectOpenRequest = request;
+  renderConversationProject();
+  const notify = (message) => { if (boundProjectOpenIsCurrent(request)) setProjectProgressStatus(message); };
+  const attachmentsPending = () => !!(state.pendingFile || state.pendingImage);
+  try {
+    if (attachmentsPending()) {
+      notify("请先处理待发送的文件或图片，再打开项目。");
+      window.alert("当前有待发送的文件或图片。请先处理附件，再打开项目。");
+      return;
+    }
+    if (boundProjectComposerComposing) { notify("请先完成正在输入的文字，再打开项目。"); return; }
+    const result = await api("/api/capabilities/space?" + new URLSearchParams({ id: projectId, view: "chat-progress" }));
+    if (!boundProjectOpenIsCurrent(request)) return;
+    if (!boundProjectStillPersisted(request)) { notify(boundProjectPersistenceMessage(request)); return; }
+    const card = window.ClownfishChatProjectProgress.snapshot(result);
+    if (card?.space?.id !== projectId) { notify("无法核对项目详情，请稍后重试。"); return; }
+    if (attachmentsPending()) {
+      notify("请先处理待发送的文件或图片，再打开项目。");
+      window.alert("当前有待发送的文件或图片。请先处理附件，再打开项目。");
+      return;
+    }
+    if (boundProjectComposerComposing) { notify("请先完成正在输入的文字，再打开项目。"); return; }
+    if (!persistBoundProjectDraft(request)) { notify("草稿未能保存，请检查本机存储后重试。"); return; }
+    if (!boundProjectOpenIsCurrent(request)) return;
+    if (!boundProjectStillPersisted(request)) { boundProjectNavigationDraft = null; notify(boundProjectPersistenceMessage(request)); return; }
+    window.location.href = "/spaces?" + new URLSearchParams({ space: projectId });
+  } catch (error) {
+    if (boundProjectOpenRequest === request) boundProjectNavigationDraft = null;
+    notify(error?.status === 404 && error.data?.code === "project_not_found"
+      ? "项目已不存在。当前会话绑定和草稿仍保留，请更换项目或稍后重试。"
+      : "暂时无法打开项目，请确认本机服务正常后重试。");
+  } finally {
+    if (boundProjectOpenRequest === request) {
+      boundProjectOpenRequest = null;
+      if (boundProjectOpenIsCurrent(request)) renderConversationProject();
+    }
+  }
 }
 
 function rememberConversationProject(scope, space) {
@@ -5704,6 +5829,8 @@ $("#setConversationProject").onclick = () => {
   chatProjectPicker.invalidate();
   chatProjectPicker.open(projectScope(true), { mode: "binding" });
 };
+$("#openConversationProject").onclick = openBoundConversationProject;
+window.addEventListener("storage", invalidateBoundProjectOpenFromStorage);
 $("#clearConversationProject").onclick = () => {
   if (!setConversationProject(projectScope(true), null)) {
     setProjectProgressStatus("无法清除本会话项目，请重试。");
@@ -5799,6 +5926,8 @@ document.addEventListener("input", (e) => {
   updateSlashMenu(e.target);
   scheduleSaveConversationDraft();
 });
+document.addEventListener("compositionstart", (e) => { if (isSlashInput(e.target)) boundProjectComposerComposing = true; }, true);
+document.addEventListener("compositionend", (e) => { if (isSlashInput(e.target)) boundProjectComposerComposing = false; }, true);
 document.addEventListener("focusout", (e) => { if (isSlashInput(e.target)) setTimeout(closeSlashMenu, 120); });
 // 捕获阶段先处理：命令键在这里吃掉，就不会再走到下面"Enter 发送"的监听。
 document.addEventListener("keydown", (e) => {
@@ -5827,8 +5956,13 @@ document.addEventListener("keydown", (e) => {
 });
 window.addEventListener("beforeunload", flushConversationDraft);
 window.addEventListener("pagehide", () => {
-  projectChatNavigation += 1;
   flushConversationDraft();
+  projectChatNavigation += 1;
+});
+window.addEventListener("pageshow", () => {
+  boundProjectNavigationDraft = null;
+  boundProjectOpenRequest = null;
+  renderConversationProject();
 });
 
 // 把录音（webm/ogg/mp4）解码后重编码为 16k 单声道 16bit WAV，ASR 才认
