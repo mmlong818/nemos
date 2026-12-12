@@ -82,6 +82,8 @@ function setPage() {
   $("#workBackToProjects").hidden=!projectDetail;
   $("#workChatProject").hidden=true;
   $("#workSearchToggle").hidden=projectDetail||view==="memory"||view==="artifacts";
+  if (view === "spaces" && !projectDetail) $("#workSearchToggle").removeAttribute("aria-haspopup");
+  else $("#workSearchToggle").setAttribute("aria-haspopup", "dialog");
   window.ClownfishNavigation.sync();
   $("#workSearchEyebrow").textContent = copy[1];
   $("#workSearchTitle").textContent = `搜索${copy[1]}`;
@@ -436,37 +438,121 @@ function renderTasks() {
   };
 }
 
-function renderSpaceRow(space) {
+let spaceSearchQuery = "";
+let spaceArchivedOpen = false;
+let spaceOpenMenuId = null;
+let spaceOpenMenuHost = null;
+let spaceOpenMenuElement = null;
+
+function spaceIdentity(space, all) {
+  const title = space.title || "未命名项目";
+  const sameTitle = all.filter((item) => (item.title || "未命名项目") === title);
+  if (sameTitle.length < 2) return "";
+  const ids = sameTitle.map((item) => String(item.id));
+  let length = 6;
+  while (length < String(space.id).length && ids.some((id) => id !== space.id && id.slice(-length) === String(space.id).slice(-length))) length += 2;
+  return String(space.id).slice(-length);
+}
+
+function matchingSpaces(spaces) {
+  const query = spaceSearchQuery.trim().toLocaleLowerCase();
+  return query ? spaces.filter((space) => `${space.title || ""} ${space.description || ""}`.toLocaleLowerCase().includes(query)) : spaces;
+}
+
+function closeSpaceMenu(restoreFocus = false) {
+  const trigger = spaceOpenMenuId && [...document.querySelectorAll("[data-space-menu-toggle]")].find((item) => item.dataset.spaceMenuToggle === spaceOpenMenuId);
+  document.querySelectorAll("[data-space-menu]").forEach((menu) => { menu.hidden = true; });
+  if (spaceOpenMenuHost) {
+    if (spaceOpenMenuElement?.parentElement === document.body) spaceOpenMenuHost.append(spaceOpenMenuElement);
+    spaceOpenMenuHost = null;
+    spaceOpenMenuElement = null;
+  }
+  document.querySelectorAll("[data-space-menu-toggle]").forEach((item) => item.setAttribute("aria-expanded", "false"));
+  spaceOpenMenuId = null;
+  if (restoreFocus) trigger?.focus();
+}
+
+function openSpaceMenu(trigger) {
+  const id = trigger.dataset.spaceMenuToggle;
+  const wasOpen = spaceOpenMenuId === id;
+  closeSpaceMenu();
+  if (wasOpen) return;
+  const menu = [...document.querySelectorAll("[data-space-menu]")].find((item) => item.dataset.spaceMenu === id);
+  if (!menu) return;
+  spaceOpenMenuHost = menu.parentElement;
+  spaceOpenMenuElement = menu;
+  document.body.append(menu);
+  menu.onclick = $("#content").onclick;
+  menu.hidden = false;
+  trigger.setAttribute("aria-expanded", "true");
+  spaceOpenMenuId = id;
+  const bounds = trigger.getBoundingClientRect();
+  const menuBounds = menu.getBoundingClientRect();
+  const margin = 8;
+  const bottomReserve = window.innerWidth <= 720 ? 66 : margin;
+  const below = bounds.bottom + menuBounds.height + margin <= window.innerHeight - bottomReserve;
+  menu.style.top = `${Math.max(margin, below ? bounds.bottom + 4 : bounds.top - menuBounds.height - 4)}px`;
+  menu.style.left = `${Math.max(margin, Math.min(bounds.right - menuBounds.width, window.innerWidth - menuBounds.width - margin))}px`;
+  menu.querySelector("button")?.focus({ preventScroll: true });
+}
+
+function renderSpaceRow(space, all) {
   const tasks = (state.snapshot?.tasks || []).filter((task) => task.spaceId === space.id);
   const artifacts = state.snapshot?.artifacts || [];
   const resultCount = artifacts.filter((artifact) => tasks.some((task) => task.id === artifact.taskId)).length;
   const nextTask = tasks.find((task) => storylineOf(task).status === "active") || tasks[0];
+  const title = space.title || "未命名项目";
+  const identity = spaceIdentity(space, all);
   return `<article class="space-row">
     <a class="space-main" href="${projectHref(space.id)}">
       <div class="space-mark" aria-hidden="true"></div>
-      <div><h2>${escapeHtml(space.title)}</h2><p>${escapeHtml(space.description || "尚未填写目标说明")}</p></div>
+      <div><h2>${escapeHtml(title)}${identity ? `<small class="space-identity"> · ${escapeHtml(identity)}</small>` : ""}</h2><p>${escapeHtml(space.description || "尚未填写目标说明")}</p></div>
     </a>
-    <div class="space-progress"><span>${tasks.length} 个任务 · ${resultCount} 个结果</span><strong>${nextTask ? escapeHtml(storylineOf(nextTask).nextAction) : "先添加第一个任务"}</strong></div>
-    <div class="actions"><a href="/tasks?space=${encodeURIComponent(space.id)}">查看任务</a><button data-edit-space="${space.id}">编辑</button><button data-archive-space="${space.id}">归档</button></div>
+    <div class="space-progress"><span>下一步</span><strong>${nextTask ? escapeHtml(storylineOf(nextTask).nextAction) : "先添加第一个任务"}</strong><small>${tasks.length} 个任务 · ${resultCount} 个结果</small></div>
+    <div class="space-row-actions"><button type="button" class="space-menu-toggle" data-space-menu-toggle="${escapeHtml(space.id)}" aria-label="${escapeHtml(`更多操作：${title}${identity ? ` ${identity}` : ` ${space.id}`}`)}" aria-haspopup="menu" aria-expanded="false" aria-controls="space-menu-${escapeHtml(space.id)}">···</button><div class="space-menu" id="space-menu-${escapeHtml(space.id)}" data-space-menu="${escapeHtml(space.id)}" role="menu" hidden><button type="button" role="menuitem" data-edit-space="${escapeHtml(space.id)}">编辑项目</button><button type="button" role="menuitem" data-archive-space="${escapeHtml(space.id)}">归档项目</button></div></div>
   </article>`;
 }
 
-function renderSpaces() {
+function renderSpaceResults() {
   const spaces = state.snapshot?.spaces || [];
-  const active = spaces.filter((space) => space.status !== "archived");
-  const archived = spaces.filter((space) => space.status === "archived");
-  $("#content").innerHTML = `<p class="work-list-summary">${active.length} 个项目</p>
-    <div class="space-list" id="spaceList">${active.length ? active.map(renderSpaceRow).join("") : `<div class="space-empty"><h2>还没有项目</h2><p>点击“新建项目”，把同一件事的任务和成果放在一起。单个任务不必建项目。</p></div>`}</div>
-    ${archived.length ? `<details class="archived-spaces"><summary>${archived.length} 个已归档项目</summary><div>${archived.map((space) => `<div class="archived-space"><a class="archived-space-link" href="${projectHref(space.id)}"><strong>${escapeHtml(space.title)}</strong><small>${escapeHtml(space.description || "无说明")}</small></a><button data-restore-space="${escapeHtml(space.id)}">恢复</button></div>`).join("")}</div></details>` : ""}`;
+  const active = matchingSpaces(spaces.filter((space) => space.status !== "archived"));
+  const archived = matchingSpaces(spaces.filter((space) => space.status === "archived"));
+  const searching = !!spaceSearchQuery.trim();
+  closeSpaceMenu();
+  $("#spaceListSummary").textContent = searching ? `${active.length + archived.length} 个搜索结果` : `${active.length} 个项目`;
+  $("#spaceList").innerHTML = active.length ? active.map((space) => renderSpaceRow(space, spaces)).join("") : searching ? "" : '<div class="space-empty"><h2>还没有项目</h2><p>点击“新建项目”，把同一件事的任务和成果放在一起。单个任务不必建项目。</p></div>';
+  const details = $("#archivedSpaces");
+  details.hidden = !archived.length;
+  details.open = searching ? !!archived.length : spaceArchivedOpen;
+  $("#archivedSpacesSummary").textContent = `${archived.length} 个已归档项目`;
+  $("#archivedSpaceList").innerHTML = archived.map((space) => { const identity = spaceIdentity(space, spaces); return `<div class="archived-space"><a class="archived-space-link" href="${projectHref(space.id)}"><strong>${escapeHtml(space.title || "未命名项目")}${identity ? `<small class="space-identity"> · ${escapeHtml(identity)}</small>` : ""}</strong><small>${escapeHtml(space.description || "无说明")}</small></a><button data-restore-space="${escapeHtml(space.id)}" aria-label="恢复项目：${escapeHtml(space.title || "未命名项目")} ${escapeHtml(identity || space.id)}">恢复</button></div>`; }).join("");
+  $("#spaceNoMatches").hidden = !searching || !!(active.length + archived.length);
+}
+
+function renderSpaces() {
+  const searchFocused = document.activeElement?.id === "spaceSearch";
+  const selectionStart = searchFocused ? document.activeElement.selectionStart : null;
+  const selectionEnd = searchFocused ? document.activeElement.selectionEnd : null;
+  $("#content").innerHTML = `<section class="space-search" role="search"><label for="spaceSearch">搜索项目</label><div class="space-search-control"><span aria-hidden="true">⌕</span><input id="spaceSearch" type="search" autocomplete="off" placeholder="搜索项目名称或说明" value="${escapeHtml(spaceSearchQuery)}"></div></section><p class="work-list-summary" id="spaceListSummary"></p><div class="space-list" id="spaceList"></div><p class="space-no-matches" id="spaceNoMatches" hidden>没有找到匹配的项目</p><details class="archived-spaces" id="archivedSpaces"><summary id="archivedSpacesSummary"></summary><div id="archivedSpaceList"></div></details>`;
+  renderSpaceResults();
+  const search = $("#spaceSearch");
+  if (searchFocused) { search.focus(); search.setSelectionRange(selectionStart, selectionEnd); }
+  search.oninput = () => { spaceSearchQuery = search.value; renderSpaceResults(); };
+  $("#archivedSpacesSummary").onclick = () => { if (!spaceSearchQuery.trim()) spaceArchivedOpen = !$("#archivedSpaces").open; };
   $("#content").onclick = async (event) => {
+    const menuToggle = event.target.closest("[data-space-menu-toggle]");
+    if (menuToggle) return openSpaceMenu(menuToggle);
     const edit = event.target.closest("[data-edit-space]");
     const archive = event.target.closest("[data-archive-space]");
     const restore = event.target.closest("[data-restore-space]");
-    if (edit) return openSpaceDialog(spaceById(edit.dataset.editSpace));
-    if (archive && confirm("归档这个项目？其中的任务和结果会保留。")) return setSpaceStatus(archive.dataset.archiveSpace, "archived");
-    if (restore) return setSpaceStatus(restore.dataset.restoreSpace, "active");
+    if (edit) { closeSpaceMenu(); return openSpaceDialog(spaceById(edit.dataset.editSpace)); }
+    if (archive) { closeSpaceMenu(); if (confirm("归档这个项目？其中的任务和结果会保留。")) return setSpaceStatus(archive.dataset.archiveSpace, "archived"); }
+    if (restore) { closeSpaceMenu(); return setSpaceStatus(restore.dataset.restoreSpace, "active"); }
   };
 }
+
+document.addEventListener("pointerdown", (event) => { if (spaceOpenMenuId && !event.target.closest(".space-row-actions, [data-space-menu]")) closeSpaceMenu(!!document.activeElement?.closest?.("[data-space-menu]")); });
+document.addEventListener("keydown", (event) => { if (event.key === "Escape" && spaceOpenMenuId) { event.preventDefault(); closeSpaceMenu(true); } });
 
 let openingProjectConversation = false;
 
@@ -1418,6 +1504,12 @@ $("#newTaskSide").onclick = () => {
 };
 
 hydrateIcons();
+$("#workSearchToggle").addEventListener("click", (event) => {
+  if (view !== "spaces" || projectIdFromLocation() !== null) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  $("#spaceSearch")?.focus();
+}, true);
 let workSearchOverlay;
 const searchOverlay = () => workSearchOverlay || (workSearchOverlay = window.AppSearchOverlay.bind({
   dialog: "#workSearchDialog",
