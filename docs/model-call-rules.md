@@ -17,7 +17,21 @@
 
 上述三处工具调用的每次已发起尝试同样写入现有文字调用账本，按 `tool_text` 用途记录状态与服务商报告的用量；账本只保存元数据，不保存工具 Key、提示词或正文。账本统计不等于持久预算。
 
-第二阶段 B 的持久额度接线见下文；完整任务生命周期及媒体、生图、视频旁路尚未覆盖，当前不能视为全局费用控制。
+第二阶段 B 的持久额度接线见下文；文字预算生命周期及未接线媒体/直连旁路仍未覆盖，当前不能视为全局费用控制。
+
+## 媒体出站盘点（本次整改）
+
+媒体出站通过独立持久 SQLite attempt ledger 做保守单位准入；全局身份按服务生命周期固定，避免每次新 UUID 绕过累计上限。以下是代码覆盖矩阵，不代表金额硬上限：
+
+| 路径 | 实际调用 | 计量单位 | 当前状态 |
+| --- | --- | --- | --- |
+| 语音转写 | OpenAI/智谱 `/audio/transcriptions`；设置连接探针；音视频拆解转写 | 秒数或请求数 | OpenAI 与智谱调用、设置探针、拆解回调均经 ledger；智谱未知时长按请求数 |
+| 语音合成 | 智谱/OpenAI `/audio/speech`、设置试听与连接探针 | 输入字符数 | OpenAI 与智谱调用及试听均经 ledger |
+| 图片生成 | OpenAI `/images/generations`，设置探针、Agent/工具和扩展环境变量 fallback；每次当前 n=1 | 图片张数 | OpenAI 主调用、设置探针及 bundled fallback 接 ledger；fallback 单独计次 |
+| 视频生成 | 扩展工具 `/videos` POST | 生成秒数 | bundled 插件创建接 ledger；扩展沙箱外部直连调用未接 |
+| 图片/视频状态与下载 | 图片结果下载 URL、视频 `/videos/{id}` GET 与 `/content` GET | 请求/传输，不等同生成单位 | 不触发新生成，状态查询/下载不计生成额度 |
+
+媒体调用不能直接借用文字输出 Token 预算。`media-budget-store.ts` 以 provider+modality+taskId+owner 隔离累计额度；接线调用在出站前 `reserve → start`，每个 fallback/重试另行预留；started 后失败、结果不明或崩溃均保守占额。当前服务入口采用固定生命周期身份及版本化单位上限，非任务级额度；未知时长 ASR 按请求数保底。未知价格仅限制计量单位，不承诺金额。第三方/自带网络逻辑的扩展直连无法由宿主媒体 ledger 拦截；`model-call-policy.ts` 的 `coverage.mediaAndDirectCalls` 仍为 `false`；UI 尚无额度提示。
 
 ## 持久预算接线（第三阶段安全子集）
 

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import test from "node:test";
 
 import { AgentJobWorker, AgentTurnDispositionError, FileAgentJobQueue, type AgentJobQueueEvent } from "../../src/agent/index.js";
@@ -233,18 +235,45 @@ test("recovers expired leases and keeps side-effecting jobs stopped for manual r
   }
 });
 
-test("recovers jobs immediately when a new queue opens before the old lease expires", () => {
+test("a new process preserves unexpired leases and recovers them after expiry", () => {
   const fixture = temporaryQueue({ leaseMs: 60_000 });
   try {
     const read = fixture.queue.enqueue({ type: "read", payload: {} });
-    fixture.queue.claimNext("old-worker");
+    const claimedAt = new Date(Date.now() + 1_000);
+    fixture.queue.claimNext("old-worker", claimedAt);
     const write = fixture.queue.enqueue({ type: "write", payload: {}, sideEffectRisk: true });
-    fixture.queue.claimNext("old-worker");
+    fixture.queue.claimNext("old-worker", claimedAt);
 
     const restarted = new FileAgentJobQueue(fixture.file, { leaseMs: 60_000 });
+    assert.equal(restarted.get(read.id)?.status, "running");
+    assert.equal(restarted.get(write.id)?.status, "running");
+    restarted.recoverStale(new Date(claimedAt.getTime() + 60_001));
     assert.equal(restarted.get(read.id)?.status, "queued");
     assert.equal(restarted.get(write.id)?.status, "uncertain");
     assert.match(restarted.get(write.id)?.error ?? "", /reconcile/);
+  } finally {
+    rmSync(fixture.dir, { recursive: true, force: true });
+  }
+});
+
+test("two isolated processes cannot claim the same persisted job", async () => {
+  const fixture = temporaryQueue();
+  try {
+    fixture.queue.enqueue({ type: "read", payload: {} });
+    const moduleUrl = pathToFileURL(join(process.cwd(), "src/agent/job-queue.ts")).href;
+    const script = `import { FileAgentJobQueue } from ${JSON.stringify(moduleUrl)}; const queue = new FileAgentJobQueue(process.argv[1]); process.stdout.write(JSON.stringify(queue.claimNext(process.argv[2])));`;
+    const claim = (worker: string) => new Promise<string>((resolve, reject) => {
+      const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script, fixture.file, worker], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+      child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+      child.on("error", reject);
+      child.on("close", (code) => code === 0 ? resolve(stdout) : reject(new Error(stderr || `claim process exited ${code}`)));
+    });
+    const results = await Promise.all([claim("worker-one"), claim("worker-two")]);
+    assert.equal(results.filter((result) => result !== "null").length, 1);
+    assert.equal(new FileAgentJobQueue(fixture.file).list({ status: "running" }).length, 1);
   } finally {
     rmSync(fixture.dir, { recursive: true, force: true });
   }

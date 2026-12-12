@@ -8,6 +8,7 @@
 //   bash:        ZHIPU_API_KEY=... npx tsx examples/companion/chat-cli.ts
 
 import { randomUUID } from "node:crypto";
+import { MediaBudgetStore } from "./media-budget-store.js";
 import { fetch as undiciFetch } from "undici";
 import { modelResourceKey, modelScheduler } from "./model-scheduler.js";
 import { AGENT_BUDGET, resolveAgentBudget, type AgentBudget } from "./runtime-limits.js";
@@ -39,6 +40,17 @@ import type { ModelBudgetStore } from "./model-budget-store.js";
 
 let persistentBudgetStore: ModelBudgetStore | undefined;
 export function configurePersistentModelBudgetStore(store: ModelBudgetStore): void { persistentBudgetStore = store; }
+let mediaBudgetStore: MediaBudgetStore | undefined;
+export function configureLlmMediaBudgetStore(store: MediaBudgetStore): void { mediaBudgetStore = store; }
+async function withLlmMediaBudget<T>(modality: "asr" | "tts", amount: number, run: () => Promise<T>): Promise<T> {
+  if (!mediaBudgetStore) throw new Error("媒体预算服务未就绪，已阻止有偿媒体请求。");
+  const key = { provider: "zhipu", modality, taskId: "service-lifetime-v1", owner: "companion-media" };
+  const attemptId = randomUUID();
+  mediaBudgetStore.reserve(key, attemptId, amount, modality === "asr" ? { unit: "requests", amount: 100, policyVersion: "media-v1" } : undefined);
+  mediaBudgetStore.start(key, attemptId);
+  try { const result = await run(); mediaBudgetStore.finish(key, attemptId); return result; }
+  catch (error) { try { mediaBudgetStore.markAmbiguous(key, attemptId); } catch { /* preserve request error */ } throw error; }
+}
 import {
   CompanionModelHttpError,
   companionModelCapabilities,
@@ -330,7 +342,7 @@ function makeVision(apiKey: string): VisionFn {
 // —— TTS（GLM-TTS，角色专属音色）——
 function makeTts(apiKey: string): TtsFn {
   return async (text, voice) => {
-    const resp = await fetch(ZHIPU_TTS_ENDPOINT, {
+    const resp = await withLlmMediaBudget("tts", text.slice(0, 1200).length, () => fetch(ZHIPU_TTS_ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({
@@ -340,7 +352,7 @@ function makeTts(apiKey: string): TtsFn {
         response_format: "wav",
         speed: 1.0,
       }),
-    });
+    }));
     if (!resp.ok) {
       throw new Error(`[companion] zhipu tts HTTP ${resp.status}: ${(await resp.text()).slice(0, 160)}`);
     }
@@ -385,11 +397,11 @@ function makeAsr(apiKey: string): AsrFn {
     fd.append("stream", "false");
     const fileBytes = new Uint8Array(audio.buffer.slice(audio.byteOffset, audio.byteOffset + audio.byteLength) as ArrayBuffer);
     fd.append("file", new Blob([fileBytes], { type: mime || "audio/webm" }), filename || "audio.webm");
-    const resp = await fetch(ZHIPU_ASR_ENDPOINT, {
+    const resp = await withLlmMediaBudget("asr", 1, () => fetch(ZHIPU_ASR_ENDPOINT, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}` },
       body: fd,
-    });
+    }));
     if (!resp.ok) {
       throw new Error(`[companion] zhipu asr HTTP ${resp.status}: ${(await resp.text()).slice(0, 160)}`);
     }

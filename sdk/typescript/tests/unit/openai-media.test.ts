@@ -1,8 +1,18 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { beforeEach } from "node:test";
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import Database from "better-sqlite3";
 import { MockAgent } from "undici";
 import { openAIImage, openAISpeech, openAITranscribe, openAIVision, normalizePcmWav, speechProbeWav, validateImageDataUrl } from "../../examples/companion/openai-media.js";
 import { CompanionModelHttpError, companionModelFailureDiagnostic, type CompanionModelConnection } from "../../examples/companion/model-connection.js";
+import { MediaBudgetStore } from "../../examples/companion/media-budget-store.js";
+import { configureMediaBudgetStore } from "../../examples/companion/openai-media.js";
+
+let currentBudgetPath = "";
+let currentBudget: MediaBudgetStore;
+beforeEach(() => { currentBudgetPath = join(mkdtempSync(join(tmpdir(), "nemos-openai-media-")), "budget.db"); currentBudget = new MediaBudgetStore(currentBudgetPath); configureMediaBudgetStore(currentBudget); });
 
 function connection(dispatcher: MockAgent): CompanionModelConnection {
   return { provider: "openai", protocol: "openai-compatible", baseUrl: "https://api.openai.com/v1", model: "gpt-5.4", apiKey: "test-secret", transportDispatcher: dispatcher };
@@ -39,6 +49,7 @@ test("GPT 图片型号不发送 response_format；400 时只保留出错的参�
     assert.equal(error.providerParam, undefined, "不是简短标识符的 param 一律丢弃");
     return true;
   });
+  await mock.close();
 });
 
 test("official OpenAI media adapters use four exact endpoints and validate response types", async () => {
@@ -120,6 +131,19 @@ test("验证探针音频有真实采样；识别为空时默认报错，验证�
   assert.equal(await openAITranscribe(connection(mock), "gpt-transcribe", wav, "audio/wav", undefined, { allowEmpty: true }), "");
   await assert.rejects(() => openAITranscribe(connection(mock), "gpt-transcribe", wav, "audio/wav", undefined, { allowEmpty: true }), /响应格式无效/);
   await mock.close();
+});
+
+test("设置探针与拆解 ASR 回调均写入持久媒体 attempt ledger", async () => {
+  const mock = new MockAgent(); mock.disableNetConnect();
+  const api = mock.get("https://api.openai.com");
+  for (let i = 0; i < 2; i++) api.intercept({ path: "/v1/audio/transcriptions", method: "POST" }).reply(200, { text: "ok" }, { headers: { "content-type": "application/json" } });
+  const c = connection(mock), wav = speechProbeWav();
+  // Settings probe uses allowEmpty; breakdown passes the same adapter as a callback.
+  assert.equal(await openAITranscribe(c, "gpt-transcribe", wav, "audio/wav", undefined, { allowEmpty: true }), "ok");
+  assert.equal(await openAITranscribe(c, "gpt-transcribe", wav, "audio/wav"), "ok");
+  const db = new Database(currentBudgetPath, { readonly: true });
+  try { assert.equal((db.prepare("SELECT COUNT(*) AS n FROM media_attempts WHERE modality='asr' AND state='finished'").get() as { n: number }).n, 2); }
+  finally { db.close(); await mock.close(); }
 });
 
 // 真实调用：Windows 语音合成写出的 WAV 格式块是 18 字节，智谱直接回 400；改成标准 16 字节头后同一段音频识别正确。

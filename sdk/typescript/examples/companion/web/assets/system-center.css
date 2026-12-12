@@ -3,3 +3,13 @@
 .proactive-form{display:grid;gap:16px;max-width:620px}.proactive-form fieldset{border:1px solid var(--cf-line,#ddd7cd);border-radius:10px;padding:12px 16px;margin:0;display:grid;gap:8px}.proactive-form legend{font-weight:600;padding:0 4px}.proactive-toggle{display:flex;gap:8px;align-items:center}.proactive-row{display:flex;gap:16px;flex-wrap:wrap}.proactive-row label{display:flex;gap:8px;align-items:center}.proactive-form .hint{margin:0;font-size:12px;color:var(--cf-ink-soft,#656860)}.proactive-actions{display:flex;gap:12px;align-items:center}
 .proactive-form fieldset label:has(textarea){display:grid;gap:4px}.proactive-form textarea{width:100%;font:inherit;padding:8px;border:1px solid var(--cf-line,#ddd7cd);border-radius:8px}
 .watch-results{margin:0;padding-left:18px;font-size:12px;color:var(--cf-ink-soft,#656860);display:grid;gap:4px}
+/* 模型服务连接：状态和入口优先，地址及目录细节按需展开。 */
+#modelProviderConnections .model-provider-connection{gap:12px;padding:10px 0}
+#modelProviderConnections .model-provider-summary{min-width:0}
+#modelProviderConnections .model-provider-connection h3{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0 0 2px}
+#modelProviderConnections .model-provider-connection .badge{margin-left:2px}
+#modelProviderConnections .model-provider-status{font-size:12px}
+#modelProviderConnections .model-provider-details{margin-top:4px;color:var(--muted);font-size:11px}
+#modelProviderConnections .model-provider-details summary{width:max-content;max-width:100%;cursor:pointer}
+#modelProviderConnections .model-provider-details p{margin-top:4px;overflow-wrap:anywhere}
+@media(max-width:800px){#modelProviderConnections .model-provider-connection{grid-template-columns:minmax(0,1fr) auto;gap:8px;padding:9px 0}#modelProviderConnections .model-provider-connection button{justify-self:end;white-space:nowrap}}

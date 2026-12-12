@@ -1,6 +1,21 @@
 import { fetch as undiciFetch, FormData } from "undici";
 import type { CompanionModelConnection } from "./model-connection.js";
 import { CompanionModelHttpError, safeOpenAIErrorParam, safeProviderRequestId } from "./model-connection.js";
+import { randomUUID } from "node:crypto";
+import { MediaBudgetStore } from "./media-budget-store.js";
+
+let mediaBudget: MediaBudgetStore | undefined;
+/** Installed by the server before any routes can issue paid media requests. */
+export function configureMediaBudgetStore(store: MediaBudgetStore): void { mediaBudget = store; }
+async function withMediaBudget<T>(connection: CompanionModelConnection, modality: "asr" | "tts" | "image", amount: number | undefined, run: () => Promise<T>): Promise<T> {
+  if (!mediaBudget) throw new Error("媒体预算服务未就绪，已阻止有偿媒体请求。");
+  const key = { provider: connection.provider, modality, taskId: "service-lifetime-v1", owner: "companion-media" };
+  const unit = modality === "image" ? "images" as const : modality === "tts" ? "characters" as const : "requests" as const;
+  const reservation = mediaBudget.reserve(key, randomUUID(), amount, { unit, amount: modality === "image" ? 20 : modality === "tts" ? 20_000 : 100, policyVersion: "media-v1" });
+  mediaBudget.start(key, reservation.attemptId);
+  try { const result = await run(); mediaBudget.finish(key, reservation.attemptId); return result; }
+  catch (error) { try { mediaBudget.markAmbiguous(key, reservation.attemptId); } catch { /* preserve original request error */ } throw error; }
+}
 
 export type OpenAIMediaCapability = "vision" | "speech_to_text" | "text_to_speech" | "image_generation";
 const OFFICIAL = "https://api.openai.com/v1";
@@ -21,11 +36,11 @@ function officialBase(connection: CompanionModelConnection, path: string): strin
   if (!entry || !entry.paths.includes(path)) throw new Error("此能力仅对已接入的官方端点开放；兼容服务需要分别验证适配器。");
   return entry.base;
 }
-async function request(connection: CompanionModelConnection, path: string, init: RequestInit, timeoutMs = 30_000): Promise<Response> {
+async function request(connection: CompanionModelConnection, path: string, init: RequestInit, timeoutMs = 30_000, billing?: { modality: "asr" | "tts" | "image"; amount?: number }): Promise<Response> {
   const base = officialBase(connection, path);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
+  const send = async () => { try {
     const response = await undiciFetch(`${base}${path}`, {
       ...init, signal: controller.signal, dispatcher: connection.transportDispatcher,
       headers: { Authorization: `Bearer ${connection.apiKey}`, ...(init.headers || {}) },
@@ -35,7 +50,8 @@ async function request(connection: CompanionModelConnection, path: string, init:
       throw new CompanionModelHttpError(response.status, connection.provider === "zhipu" ? "智谱能力请求" : "OpenAI 能力请求", safeProviderRequestId(response.headers), undefined, param);
     }
     return response as unknown as Response;
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); } };
+  return billing ? withMediaBudget(connection, billing.modality, billing.amount, send) : send();
 }
 
 export function validateImageDataUrl(value: string, maxBytes = 10 * 1024 * 1024): { mime: string; dataUrl: string } {
@@ -127,7 +143,7 @@ export async function openAITranscribe(connection: CompanionModelConnection, mod
   const payload = type === "audio/wav" ? normalizePcmWav(audio) : audio;
   form.set("file", new Blob([new Uint8Array(payload)], { type }), `audio.${ext}`);
   if (language && language !== "auto" && /^[a-z]{2,3}(?:-[A-Z]{2})?$/.test(language)) form.set("language", language);
-  const response = await request(connection, "/audio/transcriptions", { method: "POST", body: form as never }, 60_000);
+  const response = await request(connection, "/audio/transcriptions", { method: "POST", body: form as never }, 60_000, { modality: "asr" });
   const json = await response.json() as { text?: unknown };
   if (typeof json.text !== "string") throw new Error("语音识别响应格式无效。");
   const text = json.text.trim();
@@ -141,7 +157,7 @@ export async function openAISpeech(connection: CompanionModelConnection, model: 
   const format = ["mp3", "wav", "opus", "aac", "flac"].includes(String(options.format)) ? String(options.format) : "mp3";
   const voice = /^[A-Za-z0-9_-]{1,40}$/.test(String(options.voice || "")) ? String(options.voice) : "alloy";
   const speed = Math.max(0.25, Math.min(4, Number(options.speed) || 1));
-  const response = await request(connection, "/audio/speech", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, input, voice, response_format: format, speed }) }, 60_000);
+  const response = await request(connection, "/audio/speech", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, input, voice, response_format: format, speed }) }, 60_000, { modality: "tts", amount: input.length });
   const contentType = response.headers.get("content-type") || "";
   if (!contentType.startsWith("audio/")) throw new Error("OpenAI 朗读响应不是音频。");
   const data = Buffer.from(await response.arrayBuffer());
@@ -156,7 +172,7 @@ export async function openAIImage(connection: CompanionModelConnection, model: s
     model, prompt: text, size: ["1024x1024", "1536x1024", "1024x1536"].includes(String(options.size)) ? options.size : "1024x1024",
     quality: ["low", "medium", "high"].includes(String(options.quality)) ? options.quality : "medium", n: 1,
     // GPT 图片型号总是返回 base64，不接受 response_format（传了会 HTTP 400）。
-  }) }, 120_000);
+  }) }, 120_000, { modality: "image", amount: 1 });
   const json = await response.json() as { data?: Array<{ b64_json?: string }> };
   const encoded = String(json.data?.[0]?.b64_json || "");
   if (!encoded || encoded.length > 28 * 1024 * 1024) throw new Error("OpenAI 图片响应为空或超过安全限制。");

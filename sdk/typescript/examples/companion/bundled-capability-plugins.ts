@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { MediaBudgetStore } from "./media-budget-store.js";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import type {
@@ -10,6 +11,15 @@ import type {
 
 /** 用设置里验证过的生图型号出图；没有可用型号时抛错说明原因。 */
 export type VerifiedImageGenerator = (prompt: string, options: { size?: string; quality?: string }) => Promise<{ data: Buffer; mime: string }>;
+let mediaBudgetStore: MediaBudgetStore | undefined;
+export function configureBundledMediaBudgetStore(store: MediaBudgetStore): void { mediaBudgetStore = store; }
+async function withMediaBudget<T>(modality: "image" | "video", amount: number, run: () => Promise<T>): Promise<T> {
+  if (!mediaBudgetStore) throw new Error("媒体预算服务未就绪，已阻止有偿媒体请求。");
+  const key = { provider: "media-api", modality, taskId: "service-lifetime-v1", owner: "companion-media" };
+  const id = randomUUID(); mediaBudgetStore.reserve(key, id, amount); mediaBudgetStore.start(key, id);
+  try { const result = await run(); mediaBudgetStore.finish(key, id); return result; }
+  catch (error) { try { mediaBudgetStore.markAmbiguous(key, id); } catch { /* preserve request error */ } throw error; }
+}
 
 export type BundledCapabilityPluginId = "browser.playwright" | "analysis.safe-table" | "productivity.communication-files" | "media.generate";
 
@@ -457,11 +467,11 @@ async function generateImage(input: Record<string, unknown>, dataDir: string, si
   }
   const config = mediaConfig();
   const model = String(input.model || process.env.NEMOS_IMAGE_MODEL || "gpt-image-2");
-  const response = await fetch(`${config.baseUrl}/images/generations`, {
+  const response = await withMediaBudget("image", 1, () => fetch(`${config.baseUrl}/images/generations`, {
     method: "POST", signal, headers: { "Content-Type": "application/json", Authorization: `Bearer ${config.apiKey}` },
     // GPT 图片型号总是返回 base64，不接受 response_format（传了会 HTTP 400）。
     body: JSON.stringify({ model, prompt: String(input.prompt || ""), size: String(input.size || "1024x1024"), quality: String(input.quality || "auto"), ...(/^gpt-image/i.test(model) ? {} : { response_format: "b64_json" }) }),
-  });
+  }));
   const body = await response.json() as { data?: Array<{ b64_json?: string; url?: string }>; error?: { message?: string } };
   if (!response.ok) {
     const reason = body.error?.message || `图像服务返回 ${response.status}`;
@@ -490,7 +500,8 @@ async function createVideo(input: Record<string, unknown>, signal: AbortSignal) 
   form.set("prompt", String(input.prompt || ""));
   form.set("seconds", String(input.seconds || "4"));
   form.set("size", String(input.size || "1280x720"));
-  const response = await fetch(`${config.baseUrl}/videos`, { method: "POST", signal, headers: { Authorization: `Bearer ${config.apiKey}` }, body: form });
+  const seconds = Number(form.get("seconds")) || 4;
+  const response = await withMediaBudget("video", seconds, () => fetch(`${config.baseUrl}/videos`, { method: "POST", signal, headers: { Authorization: `Bearer ${config.apiKey}` }, body: form }));
   const body = await response.json() as { id?: string; status?: string; error?: { message?: string } };
   if (!response.ok || !body.id) throw new Error(body.error?.message || `视频服务返回 ${response.status}`);
   return { content: `视频任务已创建：${body.id}（${body.status || "queued"}）。稍后用“查询视频任务”继续。`, data: body };

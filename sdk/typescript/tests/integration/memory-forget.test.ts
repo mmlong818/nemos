@@ -42,6 +42,19 @@ test("memory forget requires a fresh preview, records the result and stays forgo
     const reopened = new Database(join(app.dir, "companion.db"), { readonly: true });
     try { assert.equal((reopened.prepare("SELECT count(*) AS n FROM procedural_fts WHERE id=?").get(memoryId) as { n: number }).n, 0); }
     finally { reopened.close(); }
+    const rederive = new Database(join(app.dir, "companion.db"));
+    try {
+      const forgotten = rederive.prepare("SELECT tenant_id,user_id,scope FROM nemos_forgotten_sources WHERE deleted_memory_id=? LIMIT 1").get(memoryId) as { tenant_id: string; user_id: string; scope: string };
+      assert.throws(() => rederive.prepare(`INSERT INTO semantic
+        (id,tenant_id,user_id,layer,type,scope,content,source_json,arousal_json,surprise_json,ownership_json,created_at,last_accessed,schema_version,consolidated_from_json,source_event_ids_json)
+        VALUES('resurrected',?,?,'semantic','user',?,'synthetic','{}','{}','{}','{}','now','now','v1',?,?)`)
+        .run(forgotten.tenant_id, forgotten.user_id, forgotten.scope,
+          JSON.stringify([memoryId]), JSON.stringify([memoryId])), /source forgotten/);
+      assert.doesNotThrow(() => rederive.prepare(`INSERT INTO semantic
+        (id,tenant_id,user_id,layer,type,scope,content,source_json,arousal_json,surprise_json,ownership_json,created_at,last_accessed,schema_version,consolidated_from_json,source_event_ids_json)
+        VALUES('other-user-record',?,?,'semantic','user',?,'synthetic','{}','{}','{}','{}','now','now','v1',?,?)`)
+        .run(forgotten.tenant_id, `${forgotten.user_id}-other`, forgotten.scope, JSON.stringify([memoryId]), JSON.stringify([memoryId])));
+    } finally { rederive.close(); }
     const latest = await (await fetch(app.base + "/api/memory/forget/latest")).json() as any;
     assert.equal(latest.receipt.id, done.body.receipt.id);
     const proposals = (await (await fetch(app.base + "/api/personal-work")).json() as any).proposals;

@@ -30,6 +30,7 @@ type DurablePlan = {
 };
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const memoryFingerprint = (item: Memory, token: string) => createHmac("sha256", token).update(JSON.stringify([item.id, item.layer, item.scope, item.archival_ref, item.content, item.source, item.source_event_ids, item.evidence_count])).digest("hex");
+const MEMORY_LAYERS = ["archival", ...LAYERS] as const;
 
 /** Application-level two-step deletion. The SDK owns its memory and search-index transaction. */
 export class MemoryForgetCoordinator {
@@ -42,6 +43,32 @@ export class MemoryForgetCoordinator {
     catch { throw new Error("遗忘回执无法读取；请先修复本地记录，再执行删除"); }
     try { this.plans = existsSync(`${file}.plans`) ? JSON.parse(readFileSync(`${file}.plans`, "utf8")) as Record<string, DurablePlan> : {}; }
     catch { throw new Error("遗忘恢复记录无法读取；请先修复本地记录，再执行删除"); }
+    this.installSourceExclusionGate();
+  }
+  /** Keep the core SDK's shared INSERT path fail-closed after a source is forgotten. */
+  private installSourceExclusionGate() {
+    const db = new Database(this.dbPath);
+    try {
+      db.exec(`CREATE TABLE IF NOT EXISTS nemos_forgotten_sources (
+        tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, scope TEXT NOT NULL,
+        archival_id TEXT, deleted_memory_id TEXT, conversation_id TEXT, source_message_id TEXT,
+        created_at TEXT NOT NULL,
+        CHECK (archival_id IS NOT NULL OR deleted_memory_id IS NOT NULL OR (conversation_id IS NOT NULL AND source_message_id IS NOT NULL))
+      );
+      CREATE INDEX IF NOT EXISTS nemos_forgotten_sources_archive_idx ON nemos_forgotten_sources(tenant_id,user_id,scope,archival_id);
+      CREATE INDEX IF NOT EXISTS nemos_forgotten_sources_memory_idx ON nemos_forgotten_sources(tenant_id,user_id,scope,deleted_memory_id);`);
+      for (const layer of MEMORY_LAYERS) {
+        const gate = `
+        EXISTS (SELECT 1 FROM nemos_forgotten_sources f WHERE f.tenant_id=NEW.tenant_id AND f.user_id=NEW.user_id AND f.scope=NEW.scope AND f.archival_id=NEW.archival_ref)
+        OR EXISTS (SELECT 1 FROM json_each(COALESCE(NEW.consolidated_from_json,'[]')) j JOIN nemos_forgotten_sources f ON f.deleted_memory_id=j.value WHERE f.tenant_id=NEW.tenant_id AND f.user_id=NEW.user_id AND f.scope=NEW.scope)
+        OR EXISTS (SELECT 1 FROM json_each(COALESCE(NEW.source_event_ids_json,'[]')) j JOIN nemos_forgotten_sources f ON f.source_message_id=j.value WHERE f.tenant_id=NEW.tenant_id AND f.user_id=NEW.user_id AND f.scope=NEW.scope)
+        OR EXISTS (SELECT 1 FROM nemos_forgotten_sources f WHERE f.tenant_id=NEW.tenant_id AND f.user_id=NEW.user_id AND f.scope=NEW.scope AND f.conversation_id=json_extract(NEW.source_json,'$.conversation_id') AND f.source_message_id=json_extract(NEW.source_json,'$.source_message_id'))`;
+        db.exec(`CREATE TRIGGER IF NOT EXISTS ${layer}_forgotten_source_gate BEFORE INSERT ON ${layer} WHEN ${gate}
+          BEGIN SELECT RAISE(ABORT,'source forgotten'); END;`);
+        db.exec(`CREATE TRIGGER IF NOT EXISTS ${layer}_forgotten_source_update_gate BEFORE UPDATE OF tenant_id,user_id,scope,archival_ref,consolidated_from_json,source_event_ids_json,source_json ON ${layer} WHEN ${gate}
+          BEGIN SELECT RAISE(ABORT,'source forgotten'); END;`);
+      }
+    } finally { db.close(); }
   }
   latest(): ForgetReceipt | null { return Object.values(this.receipts).sort((a, b) => b.at.localeCompare(a.at))[0] ?? null; }
   private save(key: string, receipt: ForgetReceipt) {
@@ -103,7 +130,7 @@ export class MemoryForgetCoordinator {
       canConfirm: !plan.queue.some((item) => item.status === "analyzing"),
       auto: { memories: plan.memories.map((item) => ({ id: item.id, layer: item.layer, scope: item.scope, source: item.id === id ? "选中的记忆" : "同一归档来源链" })), queue: plan.queue.filter((item) => item.status !== "analyzing").map((item) => ({ id: item.id, source: item.archival_id })), learning: plan.learning.map((item) => ({ id: item.id, memoryId: item.memoryId })) },
       manual: plan.manual,
-      note: "原始聊天与归档保留；删除后不能保证未来模型不会从保留材料再次得出相似内容。",
+      note: "本机数据库会持续阻止该来源及已删除记忆再次派生；原始聊天、归档和外部副本仍保留，无法控制它们在本机数据库之外的使用。",
     };
   }
   async confirm(token: string, confirmed: boolean): Promise<ForgetReceipt> {
@@ -241,6 +268,40 @@ export class MemoryForgetCoordinator {
         receipt.steps.push({ kind: "index", id: item.id, status: "manual", reason: "记忆未删除，索引保持原状" });
       }
       for (const item of fresh.learning) receipt.steps.push({ kind: "learning", id: item.id, status: "manual", reason: "记忆未删除，学习提议保持原状" });
+      record();
+      return receipt;
+    }
+    // Commit durable source tombstones before deleting memories. SQLite serializes
+    // this transaction with SDK fact INSERTs: earlier inserts are found by the
+    // compensation scan below; later inserts are rejected by the triggers.
+    try {
+      const db = new Database(this.dbPath);
+      try {
+        db.transaction(() => {
+          const insert = db.prepare(`INSERT INTO nemos_forgotten_sources
+            (tenant_id,user_id,scope,archival_id,deleted_memory_id,conversation_id,source_message_id,created_at)
+            VALUES('default',?,?,?,?,?,?,?)`);
+          const at = new Date().toISOString();
+          const source = fresh.memories.find((item) => item.id === fresh.targetId)?.source;
+          const archiveId = fresh.memories.find((item) => item.id === fresh.targetId)?.archival_ref;
+          for (const item of fresh.memories) insert.run(this.user, item.scope, archiveId ?? null, item.id, source?.conversation_id ?? null, source?.source_message_id ?? null, at);
+        })();
+      } finally { db.close(); }
+      const mem = this.memory();
+      const allNow = (await Promise.all(MEMORY_LAYERS.map((layer) => mem.forUser(this.user).listByLayer(layer, { limit: 100000 })))).flat();
+      const plannedIds = new Set(fresh.memories.map((item) => item.id));
+      const anchor = fresh.memories.find((item) => item.id === fresh.targetId);
+      if (anchor?.archival_ref) for (const item of allNow) {
+        if (plannedIds.has(item.id) || item.layer === "archival" || item.archival_ref !== anchor.archival_ref || item.scope !== anchor.scope) continue;
+        if ((item.source_event_ids?.length ?? 0) > 1 || (item.evidence_count ?? 1) > 1) continue;
+        fresh.memories.push(item);
+        plannedIds.add(item.id);
+      }
+    } catch {
+      for (const item of fresh.memories) {
+        receipt.steps.push({ kind: "memory", id: item.id, status: "failed", reason: "来源抑制无法持久化，未执行删除" });
+        receipt.steps.push({ kind: "index", id: item.id, status: "manual", reason: "来源抑制失败，索引保持原状" });
+      }
       record();
       return receipt;
     }

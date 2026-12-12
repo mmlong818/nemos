@@ -113,7 +113,15 @@ test("进程中断后自动接续：复用已保存整理回执，不重做已�
       await new Promise((r) => setTimeout(r, 30));
     }
     assert.ok(interrupted); h.state.delayMs = 0;
-    // Simulate an abrupt interruption. SIGTERM drains and closes provider routes on Unix.
+    // Mark the lease expired before the abrupt interruption, so restart tests
+    // crash recovery without relying on the production five-minute lease.
+    const queueFile = h.dir + "/agent-jobs.json";
+    const queue = JSON.parse(readFileSync(queueFile, "utf8"));
+    const persistedJob = queue.jobs.find((job: any) => job.id === record.id);
+    assert.ok(persistedJob);
+    persistedJob.leaseUntil = new Date(Date.now() - 1).toISOString();
+    writeFileSync(queueFile, JSON.stringify(queue, null, 2));
+    // Simulate an abrupt interruption.
     await h.crashAndRestart();
     let result: any;
     for (let i = 0; i < 200; i++) {

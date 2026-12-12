@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 import { AgentTurnDispositionError } from "./completion.js";
@@ -114,8 +114,9 @@ export class FileAgentJobQueue {
     this.onChange = options.onChange;
     mkdirSync(dirname(file), { recursive: true });
     this.load();
-    // 进程启动时，文件中的 running 一定属于上一个 Worker；不能等旧租约自然过期。
-    this.recoverStale(new Date(), true);
+    // A different process may still own an unexpired lease; only recover it
+    // after expiry so opening a second queue cannot steal active work.
+    this.recoverStale();
   }
 
   enqueue(input: AgentJobInput): AgentJobRecord {
@@ -160,10 +161,14 @@ export class FileAgentJobQueue {
   }
 
   claimNext(workerId: string, now = new Date()): AgentJobRecord | null {
-    const next = [...this.jobs.values()]
+    return this.withClaimLock(() => {
+      // Each process has its own in-memory snapshot. Refresh it while holding
+      // the cross-process lock so a second worker observes the first claim.
+      this.load(true);
+      const next = [...this.jobs.values()]
       .filter((job) => job.status === "queued" && Date.parse(job.availableAt) <= now.getTime())
       .sort((a, b) => (b.priority ?? 0) - (a.priority ?? 0) || a.createdAt.localeCompare(b.createdAt))[0];
-    if (!next) return null;
+      if (!next) return null;
     const nowIso = now.toISOString();
     next.status = "running";
     next.workerId = workerId;
@@ -174,8 +179,9 @@ export class FileAgentJobQueue {
     next.cancellationRequested = false;
     delete next.error;
     this.save();
-    this.emitChange("claimed", next);
-    return structuredClone(next);
+      this.emitChange("claimed", next);
+      return structuredClone(next);
+    });
   }
 
   /**
@@ -491,7 +497,8 @@ export class FileAgentJobQueue {
     return job;
   }
 
-  private load(): void {
+  private load(replace = false): void {
+    if (replace) this.jobs.clear();
     if (!existsSync(this.file)) return;
     try {
       const data = JSON.parse(readFileSync(this.file, "utf8")) as JobFile;
@@ -515,6 +522,38 @@ export class FileAgentJobQueue {
     const temp = `${this.file}.${process.pid}.tmp`;
     writeFileSync(temp, JSON.stringify({ version: 1, jobs: [...this.jobs.values()] }, null, 2));
     renameSync(temp, this.file);
+  }
+
+  private withClaimLock<T>(run: () => T): T {
+    const lockFile = `${this.file}.claim-lock`;
+    const deadline = Date.now() + 10_000;
+    let descriptor: number | undefined;
+    while (descriptor === undefined) {
+      try {
+        descriptor = openSync(lockFile, "wx");
+        writeFileSync(descriptor, JSON.stringify({ pid: process.pid, createdAt: Date.now() }));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        try {
+          const owner = JSON.parse(readFileSync(lockFile, "utf8")) as { pid?: number };
+          if (typeof owner.pid === "number" && owner.pid > 0) {
+            try { process.kill(owner.pid, 0); }
+            catch (probeError) {
+              if ((probeError as NodeJS.ErrnoException).code === "ESRCH") unlinkSync(lockFile);
+            }
+          }
+        } catch (probeError) {
+          if ((probeError as NodeJS.ErrnoException).code === "ENOENT") continue;
+        }
+        if (Date.now() >= deadline) throw new Error("Timed out waiting for the Agent job claim lock");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+      }
+    }
+    try { return run(); }
+    finally {
+      closeSync(descriptor);
+      try { unlinkSync(lockFile); } catch { /* Another process may already have recovered the lock. */ }
+    }
   }
 
   private emitChange(action: AgentJobQueueEvent["action"], job: AgentJobRecord): void {

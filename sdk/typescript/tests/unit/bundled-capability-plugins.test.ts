@@ -7,9 +7,11 @@ import test from "node:test";
 import { createMcpProviderFromManifest, validateAgentExtensionManifest } from "../../src/index.js";
 import {
   bundledCapabilityPluginCatalog,
+  configureBundledMediaBudgetStore,
   createBundledCapabilityProvider,
 } from "../../examples/companion/bundled-capability-plugins.js";
 import { platformConnectorStatuses } from "../../examples/companion/product-platform.js";
+import { MediaBudgetStore } from "../../examples/companion/media-budget-store.js";
 
 const packageRoot = resolve(__dirname, "../..");
 
@@ -125,6 +127,8 @@ test("媒体插件通过本机模拟端点生成图像并完成视频生命周�
   process.env.NEMOS_MEDIA_API_BASE = `http://127.0.0.1:${(address as { port: number }).port}/v1`;
   process.env.NEMOS_MEDIA_API_KEY = "test-only-key";
   const dataDir = mkdtempSync(resolve(tmpdir(), "nemos-media-plugin-"));
+  const budget = new MediaBudgetStore(resolve(dataDir, "media-budget.db"));
+  configureBundledMediaBudgetStore(budget);
   try {
     const item = bundledCapabilityPluginCatalog({ packageRoot }).find((candidate) => candidate.id === "media.generate")!;
     const provider = createBundledCapabilityProvider(item.manifest, dataDir)!;
@@ -148,6 +152,7 @@ test("媒体插件通过本机模拟端点生成图像并完成视频生命周�
       "GET /v1/videos/video_test_1/content",
     ]);
   } finally {
+    budget.close();
     if (previousBase === undefined) delete process.env.NEMOS_MEDIA_API_BASE;
     else process.env.NEMOS_MEDIA_API_BASE = previousBase;
     if (previousKey === undefined) delete process.env.NEMOS_MEDIA_API_KEY;

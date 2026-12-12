@@ -16,6 +16,7 @@ function fixture(records: Memory[], queue: Array<{ id: string; archival_id: stri
   const dbPath = join(dir, "memory.db");
   const db = new Database(dbPath);
   db.exec("CREATE TABLE ingest_queue(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,archival_id TEXT,status TEXT,updated_at TEXT,completed_at TEXT)");
+  for (const layer of ["archival", "personal_semantic", "semantic", "episodic", "procedural"]) db.exec(`CREATE TABLE ${layer}(id TEXT,tenant_id TEXT,user_id TEXT,scope TEXT,archival_ref TEXT,consolidated_from_json TEXT,source_event_ids_json TEXT,source_json TEXT)`);
   for (const item of queue) db.prepare("INSERT INTO ingest_queue VALUES(?,?,?,?,?,?,?)").run(item.id, "default", "me", item.archival_id, item.status, "", null);
   db.close();
   const active = new Map(records.map((item) => [item.id, item]));
@@ -99,5 +100,27 @@ test("analyzing source cannot be confirmed while a worker may write it back", as
     assert.ok(preview.manual.some((item) => item.id === "running"));
     await assert.rejects(f.coordinator.confirm(preview.token, true), /正在运行/);
     assert.ok(f.active.has("target"));
+  } finally { f.close(); }
+});
+
+test("forgotten source gates survive restart, block extract and reflect writes, and preserve other scopes/users", async () => {
+  const f = fixture([memory("target", "archive-a")]);
+  try {
+    const preview = await f.coordinator.preview("target");
+    await f.coordinator.confirm(preview.token, true);
+    const restarted = f.restart();
+    const db = new Database(f.dbPath);
+    try {
+      const insert = db.prepare("INSERT INTO semantic VALUES(?,?,?,?,?,?,?,?)");
+      assert.throws(() => insert.run("resurrect-extract", "default", "me", "global", "archive-a", null, null, '{}'), /source forgotten/);
+      assert.throws(() => insert.run("resurrect-reflect", "default", "me", "global", null, '[\"target\"]', '[\"target\"]', '{}'), /source forgotten/);
+      assert.throws(() => insert.run("resurrect-event", "default", "me", "global", null, null, '[\"target\"]', '{}'), /source forgotten/);
+      db.prepare("INSERT INTO semantic VALUES(?,?,?,?,?,?,?,?)").run("unrelated-row", "default", "me", "global", null, null, null, '{}');
+      assert.throws(() => db.prepare("UPDATE semantic SET archival_ref='archive-a' WHERE id='unrelated-row'").run(), /source forgotten/);
+      assert.throws(() => db.prepare("UPDATE semantic SET source_event_ids_json='[\"target\"]' WHERE id='unrelated-row'").run(), /source forgotten/);
+      assert.doesNotThrow(() => insert.run("other-scope", "default", "me", "private", "archive-a", null, null, '{}'));
+      assert.doesNotThrow(() => insert.run("other-user", "default", "someone-else", "global", "archive-a", null, null, '{}'));
+    } finally { db.close(); }
+    assert.ok(restarted.latest());
   } finally { f.close(); }
 });

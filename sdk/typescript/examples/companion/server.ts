@@ -62,8 +62,9 @@ import { LONG_FORM_EXPERT_IDS } from "./experts.js";
 import {
   dependencyArtifactBlock,
 } from "./expert-contracts.js";
-import { configurePersistentModelBudgetStore, resolveLLM, searchWeb, turnDispositionUserMessage, type ResolvedLLM } from "./llm.js";
+import { configureLlmMediaBudgetStore, configurePersistentModelBudgetStore, resolveLLM, searchWeb, turnDispositionUserMessage, type ResolvedLLM } from "./llm.js";
 import { ModelBudgetStore } from "./model-budget-store.js";
+import { MediaBudgetStore } from "./media-budget-store.js";
 import { resolveToolZhipuKey, zhipuToolChat, zhipuToolChatOrSource } from "./tool-text-model.js";
 import { FileLlmCallLedger } from "./llm-call-ledger.js";
 import { checkCompanionChatModel, checkSingleCompanionModel } from "./model-readiness.js";
@@ -132,7 +133,7 @@ import {
   type QuickSetupProvider,
   type QuickSetupTarget,
 } from "./model-quick-setup.js";
-import { openAIImage, openAISpeech, openAITranscribe, openAIVision, speechProbeWav, type OpenAIMediaCapability } from "./openai-media.js";
+import { configureMediaBudgetStore, openAIImage, openAISpeech, openAITranscribe, openAIVision, speechProbeWav, type OpenAIMediaCapability } from "./openai-media.js";
 import { PROVIDER_CATALOG, officialProviderEndpoint, providerCatalogEntry, type ProviderId } from "./provider-catalog.js";
 import { discoverOfficialProviderCatalog, resolveOfficialProviderBaseUrl } from "./provider-catalog-discovery.js";
 import { COMPANION_MEMORY_FEATURES } from "./memory-config.js";
@@ -183,7 +184,7 @@ import { OfficeWorkbenchStateStore } from "./office-workbench-state.js";
 import { TaskFileRegistry } from "./task-files.js";
 import { createMarketDataAdapter } from "./market-data-adapter.js";
 import { AgentExtensionUpdateService } from "./agent-extension-updates.js";
-import { createBundledCapabilityProvider, spawnsUnsandboxedProcess } from "./bundled-capability-plugins.js";
+import { configureBundledMediaBudgetStore, createBundledCapabilityProvider, spawnsUnsandboxedProcess } from "./bundled-capability-plugins.js";
 import { extensionRuntimeReady, platformConnectorStatuses } from "./product-platform.js";
 import { isAllowedLocalRequest, isPrivateNetworkAddress, readPublicWebUrl } from "./local-http-security.js";
 import { defaultNetworkPolicy, normalizeNetworkPolicy, NetworkPolicyError } from "./network-policy.js";
@@ -262,6 +263,10 @@ recoverAgentJobStorage(DATA_DIR, DATA_DIR === defaultDataDir ? legacyDataDir : u
 migrateStoredPersonaIdentities(DATA_DIR);
 const modelBudgetStore = new ModelBudgetStore(join(DATA_DIR, "model-call-policy.db"));
 configurePersistentModelBudgetStore(modelBudgetStore);
+const mediaBudgetStore = new MediaBudgetStore(join(DATA_DIR, "media-budget.db"));
+configureMediaBudgetStore(mediaBudgetStore);
+configureLlmMediaBudgetStore(mediaBudgetStore);
+configureBundledMediaBudgetStore(mediaBudgetStore);
 // Only closed detail rows expire. Owner tombstones remain to prevent reissuing a replayed task.
 const collectModelBudgetDetails = () => {
   try { modelBudgetStore.collectClosed(Date.now() - 24 * 60 * 60_000); }
@@ -7218,12 +7223,8 @@ const server = createServer(async (req, res) => {
       try {
         const route = resolveMediaRoute("speech_to_text");
         const language = String(req.headers["x-clownfish-language"] || "auto");
-        const transcribe = () => openAITranscribe(route.record.connection, route.modelId, audio, String(mime), language);
-        // 真实使用里经本机代理转发时偶发网络失败，紧接着再发就好：网络类错误多试一次，其余不重试。
-        const text = await transcribe().catch((error) => {
-          if (companionModelFailureDiagnostic(error)?.category !== "network") throw error;
-          return transcribe();
-        });
+        // 语音识别是有偿媒体请求；网络错误不能证明服务商未处理请求，因此不自动重发。
+        const text = await openAITranscribe(route.record.connection, route.modelId, audio, String(mime), language);
         send(res, 200, { text, model: route.modelId });
       } catch (e) {
         // 原来一律回 400 且不带说明，界面只能显示"请求无法完成"：网络与服务商错误换成可展示的原因，我们自己抛的原样给。

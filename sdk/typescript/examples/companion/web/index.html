@@ -1185,13 +1185,12 @@
   .source-actions button.primary { background:var(--grad); color:#fff; border:none; }
   .source-status-line { min-height:18px; color:var(--muted); font-size:11.5px; line-height:1.45; margin-top:8px; }
   .cap-panel { padding:12px 16px; overflow-y:auto; display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-  .cap-note, .cap-card {
+  .cap-card {
     border:1px solid rgba(139,92,246,.13);
     border-radius:14px;
     background:rgba(255,255,255,.78);
     padding:12px;
   }
-  .cap-note { grid-column:1 / 3; color:var(--muted); font-size:12px; line-height:1.6; background:rgba(139,92,246,.06); }
   .cap-card h3 { margin-bottom:10px; font-size:13px; }
   .cap-card input, .cap-card textarea, .cap-card select {
     width:100%;
@@ -1330,12 +1329,6 @@
   .skill-audit-head b { display:block; font-size:15px; color:var(--ink); }
   .skill-audit-head span { display:block; margin-top:2px; color:var(--muted); font-size:11px; }
   .skill-state { font-weight:850; }
-  .skill-manager-note {
-    margin:0 0 8px;
-    color:var(--muted);
-    font-size:11.5px;
-    line-height:1.45;
-  }
   .skill-row { grid-template-columns:1fr auto; align-items:flex-start; }
   .skill-meta { display:flex; gap:6px; flex-wrap:wrap; margin-top:6px; }
   .skill-pill {
@@ -2622,7 +2615,7 @@
         <input id="onboardName" maxlength="24" autocomplete="name" placeholder="例如：老陈 / 小林 / 先生" />
         <div class="onboard-hint">之后你也可以对某个角色说“以后叫我……”，为 ta 单独调整称呼。</div>
         <div id="onboardError" class="onboard-error"></div>
-        <button id="onboardStart" class="btn-primary" type="button">开始使用</button>
+        <div class="onboard-actions"><button id="onboardStart" class="btn-primary" type="button">保存称呼</button><button id="onboardSkip" class="btn-secondary" type="button">稍后再说</button></div>
       </div>
     </div>
   </div>
@@ -3041,7 +3034,6 @@
     <div class="modal-box" style="width:860px">
       <div class="modal-head"><span id="capTitle">开发控制台</span><button id="capclose" type="button" aria-label="关闭开发控制台">×</button></div>
       <div class="cap-panel">
-        <div class="cap-note">这里管理小丑鱼使用的能力、固定任务和交付物。专家需要工具时，会由小丑鱼在当前对话中统一执行。</div>
         <section class="cap-card cap-full" aria-labelledby="agentOpsTitle">
           <div class="agent-ops-head">
             <div>
@@ -4609,8 +4601,13 @@ function showOnboardingModal() {
   const modal = $("#onboardingmodal");
   $("#onboardName").value = state.profile && state.profile.displayName ? state.profile.displayName : "";
   $("#onboardError").textContent = "";
-  modal.classList.add("show");
-  setTimeout(() => $("#onboardName").focus(), 80);
+  // 称呼是可选偏好；首次进入保持主工作区可用。
+  modal.classList.remove("show");
+}
+
+function skipOnboarding() {
+  $("#onboardingmodal").classList.remove("show");
+  $("#txt")?.focus();
 }
 
 function onboardingBubbleDelay(text, index) {
@@ -4624,7 +4621,7 @@ async function completeOnboarding() {
   if (onboardingBusy) return;
   const btn = $("#onboardStart");
   const name = ($("#onboardName").value || "").trim();
-  if (!name) { $("#onboardError").textContent = "请先输入一个称呼。"; $("#onboardName").focus(); return; }
+  if (!name) { $("#onboardError").textContent = "输入称呼后即可保存，也可以稍后再说。"; $("#onboardName").focus(); return; }
   onboardingBusy = true;
   btn.disabled = true;
   $("#onboardError").textContent = "";
@@ -7851,7 +7848,7 @@ function renderAbilityList() {
       + '<div class="cap-edit-body">' + body + '</div>'
       + '</details>';
   }).join("") || '<div class="cap-row"><div><strong>还没有能力</strong><span>新增或导入能力后会出现在这里。</span></div></div>';
-  box.innerHTML = '<div class="skill-manager-note">' + esc(capabilityOwnerName()) + ' 统一执行能力。其他专家需要工具时，会在当前对话中转交给 ' + esc(capabilityOwnerName()) + ' 执行。</div><div class="cap-edit-list">' + rows + '</div>';
+  box.innerHTML = '<div class="cap-edit-list">' + rows + '</div>';
   box.querySelectorAll(".ability-save").forEach((btn) => {
     btn.onclick = () => updateAbility(btn.closest(".cap-edit-row").dataset.id);
   });
@@ -8655,6 +8652,7 @@ $("#sm-chatclear").onclick = () => smRun(clearChat);
 $("#sideCap").onclick = () => { window.location.href = "/capabilities"; };
 $("#sideDesktopTool").onclick = openToolModal;
 $("#onboardStart").onclick = completeOnboarding;
+$("#onboardSkip").onclick = skipOnboarding;
 $("#onboardName").addEventListener("keydown", (e) => {
   if (e.key === "Enter") completeOnboarding();
 });
